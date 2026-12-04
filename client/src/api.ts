@@ -60,6 +60,102 @@ export const api = {
   getTickerDetail: (args: { ticker: string }) => call<TickerDetail>("getTickerDetail", args),
 };
 
+// ---- Webull OpenAPI trading (Worker routes /api/webull/*, see
+// worker/src/webull.ts). The App Key / Secret never reach the client:
+// status carries booleans only, account ids are masked server-side.
+export type WebullEnvironment = "sandbox" | "production";
+export type WebullTokenState = "none" | "configured" | "valid" | "needs_verification" | "expired";
+
+export interface WebullStatus {
+  configured: boolean;
+  environment: WebullEnvironment;
+  protected: boolean;
+  token: WebullTokenState;
+  needsVerification: boolean;
+  accountConfigured: boolean;
+  message: string;
+}
+
+export interface WebullBalance {
+  netLiquidation: number | null;
+  buyingPower: number | null;
+  cash: number | null;
+  marketValue: number | null;
+}
+
+export interface WebullAccount {
+  accounts: { accountIdMasked: string; accountType: string }[];
+  selectedAccountType: string | null;
+  balance: WebullBalance | null;
+}
+
+export interface WebullPosition {
+  symbol: string;
+  quantity: number | null;
+  marketValue: number | null;
+  cost: number | null;
+  unrealizedPnl: number | null;
+}
+
+export interface WebullOrderInput {
+  symbol: string;
+  side: "BUY" | "SELL";
+  orderType: "MARKET" | "LIMIT";
+  limitPrice?: number;
+  quantity: number;
+  timeInForce: "DAY" | "GTC";
+  price?: number;
+  confirm?: boolean;
+}
+
+export interface WebullOrderPreview {
+  preview: unknown;
+  estimatedCost: number | null;
+  clientOrderId: string;
+}
+
+export interface WebullOrderPlaced {
+  orderId: string | null;
+  clientOrderId: string;
+  raw: unknown;
+}
+
+async function callWebull<T>(path: string, method: "GET" | "POST", body?: unknown): Promise<T> {
+  const res = await fetch(`${API_URL}/api/webull/${path}`, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      ...(API_TOKEN ? { "x-api-token": API_TOKEN } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let j: { error?: string; code?: string; needsVerification?: boolean } & Record<string, unknown> = {};
+  try {
+    j = (await res.json()) as typeof j;
+  } catch {
+    // keep the status message
+  }
+  if (!res.ok) {
+    const err = new Error(j.error ?? `Webull ${path} failed (${res.status})`) as Error & {
+      code?: string;
+      needsVerification?: boolean;
+    };
+    err.code = j.code;
+    err.needsVerification = j.needsVerification;
+    throw err;
+  }
+  return j as T;
+}
+
+export const webullApi = {
+  status: () => callWebull<WebullStatus>("status", "GET"),
+  account: () => callWebull<WebullAccount>("account", "POST", {}),
+  positions: () => callWebull<{ positions: WebullPosition[] }>("positions", "POST", {}),
+  orderPreview: (args: WebullOrderInput) => callWebull<WebullOrderPreview>("order/preview", "POST", args),
+  orderPlace: (args: WebullOrderInput & { confirm: true }) =>
+    callWebull<WebullOrderPlaced>("order/place", "POST", args),
+};
+
 // Same helper shape the original api.ts exported, so App.tsx's
 // `ApiResponse<typeof api, "getDashboard">` keeps working.
 export type ApiResponse<T, K extends keyof T> = T[K] extends (...args: never[]) => Promise<infer R> ? R : never;
