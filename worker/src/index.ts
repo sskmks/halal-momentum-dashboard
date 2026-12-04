@@ -12,6 +12,11 @@
 //   POST /api/setBusinessOverride, /api/importHalalList,
 //        /api/addHalalTicker, /api/removeHalalTicker,
 //        /api/clearHalalList, /api/toggleStar, /api/getTickerDetail
+//   Webull OpenAPI trading (worker/src/webull.ts):
+//   GET  /api/webull/status, POST /api/webull/account,
+//   /api/webull/positions, /api/webull/order/preview,
+//   /api/webull/order/place (confirm only). Protected by API_TOKEN
+//   when that secret is set — see runWebull below.
 //
 // Auth: reads are public (the data is public market data). Mutations
 // (stars, overrides, halal list) are protected ONLY if you set the
@@ -28,6 +33,16 @@
 // authority on the window.
 
 import { Actions, ctxFor, getDb, setHalalMaxPerScan, type Env } from "./server";
+import {
+  OrderInput,
+  WebullError,
+  webullAccountSummary,
+  webullPlaceOrder,
+  webullPositions,
+  webullPreviewOrder,
+  webullResolveAccountId,
+  webullStatus,
+} from "./webull";
 
 const MUTATIONS = new Set([
   "setBusinessOverride",
@@ -37,6 +52,77 @@ const MUTATIONS = new Set([
   "clearHalalList",
   "toggleStar",
 ]);
+
+// ---- Webull OpenAPI trading (worker/src/webull.ts) ----
+// GET  /api/webull/status        -> configured / environment / token state (booleans only)
+// POST /api/webull/account       -> accounts (masked ids) + balance of the selected account
+// POST /api/webull/positions     -> current positions of the selected account
+// POST /api/webull/order/preview -> estimate an order (never places one)
+// POST /api/webull/order/place   -> place an order, ONLY with { confirm: true }
+// The App Key / App Secret live ONLY as Worker secrets (Env). They are
+// never returned, logged, or sent to the client. When the dashboard's
+// API_TOKEN secret is set, every /api/webull/* route requires the
+// x-api-token header too — otherwise anyone with the dashboard URL
+// could place orders on the connected account. If API_TOKEN is not
+// set, the URL must stay private (see README).
+async function runWebull(env: Env, request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  const m = /^\/api\/webull\/(status|account|positions|order\/preview|order\/place)$/.exec(url.pathname);
+  if (!m) return json({ error: "not found" }, 404);
+  const route = m[1];
+  if (env.API_TOKEN) {
+    const token = request.headers.get("x-api-token") ?? request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "");
+    if (token !== env.API_TOKEN) return json({ error: "unauthorized" }, 401);
+  }
+  let body: unknown = {};
+  if (request.method === "POST") {
+    try {
+      body = await request.json();
+    } catch {
+      body = {};
+    }
+  }
+  try {
+    switch (route) {
+      case "status": {
+        if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+        return json(await webullStatus(env));
+      }
+      case "account": {
+        const s = await webullAccountSummary(env);
+        return json({ ok: true, ...s });
+      }
+      case "positions": {
+        const acct = await webullResolveAccountId(env);
+        return json({ ok: true, positions: await webullPositions(env, acct.accountId) });
+      }
+      case "order/preview": {
+        const parsed = OrderInput.safeParse((body as Record<string, unknown>) ?? {});
+        if (!parsed.success) return json({ error: "invalid order", details: parsed.error.flatten() }, 400);
+        const out = await webullPreviewOrder(env, parsed.data);
+        return json({ ok: true, ...out });
+      }
+      case "order/place": {
+        const parsed = OrderInput.safeParse((body as Record<string, unknown>) ?? {});
+        if (!parsed.success) return json({ error: "invalid order", details: parsed.error.flatten() }, 400);
+        if (parsed.data.confirm !== true) {
+          return json({ error: "Place requires an explicit confirm flag from the trade panel." }, 400);
+        }
+        const out = await webullPlaceOrder(env, parsed.data);
+        return json({ ok: true, ...out });
+      }
+      default:
+        return json({ error: "not found" }, 404);
+    }
+  } catch (e) {
+    if (e instanceof WebullError) {
+      console.error(`[webull] ${route} failed: ${e.code}`);
+      return json({ ok: false, error: e.message, code: e.code, needsVerification: e.needsVerification }, e.status);
+    }
+    console.error(`[webull] ${route} failed`, e);
+    return json({ ok: false, error: "Webull request failed." }, 500);
+  }
+}
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -89,6 +175,9 @@ export default {
     }
     if (url.pathname === "/api/health" && request.method === "GET") {
       return json({ ok: true, time: new Date().toISOString() });
+    }
+    if (url.pathname.startsWith("/api/webull/")) {
+      return runWebull(env, request);
     }
     const m = /^\/api\/([A-Za-z]+)$/.exec(url.pathname);
     if (m && request.method === "POST") {
