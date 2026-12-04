@@ -1,0 +1,114 @@
+// Pure indicator math for the detail-sheet chart — no imports, so it
+// is unit-testable from tests/indicators.test.ts and reusable from
+// the ChartPanel component.
+//
+// EMA: seeded with the SMA of the first N closes, then the standard
+// EMA formula (k = 2 / (N + 1)). Entries before the seed are null.
+// VWAP: cumulative sum(typicalPrice x volume) / cumulative
+// sum(volume), typicalPrice = (high + low + close) / 3, accumulating
+// from the first candle of the fetched session (intraday only —
+// never carried across days). For the derived 10s/30s candles the
+// merged volume is used, so VWAP still works. Candles with no volume
+// contribute nothing; if a series has no volume at all, VWAP is null
+// throughout rather than invented.
+
+export function emaSeries(closes: number[], period: number): (number | null)[] {
+  const out: (number | null)[] = new Array(closes.length).fill(null);
+  if (period < 1 || closes.length < period) return out;
+  let sum = 0;
+  for (let i = 0; i < period; i++) sum += closes[i] as number;
+  let prev = sum / period; // seed: SMA of the first N closes
+  out[period - 1] = prev;
+  const k = 2 / (period + 1);
+  for (let i = period; i < closes.length; i++) {
+    prev = (closes[i] as number) * k + prev * (1 - k);
+    out[i] = prev;
+  }
+  return out;
+}
+
+export function vwapSeries(
+  candles: { high: number; low: number; close: number; volume: number }[],
+): (number | null)[] {
+  const out: (number | null)[] = new Array(candles.length).fill(null);
+  let cumPV = 0;
+  let cumV = 0;
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i] as { high: number; low: number; close: number; volume: number };
+    const typical = (c.high + c.low + c.close) / 3;
+    cumPV += typical * c.volume;
+    cumV += c.volume;
+    out[i] = cumV > 0 ? cumPV / cumV : null;
+  }
+  return out;
+}
+
+// ---- Live candle buffer helpers (ChartPanel) ----
+// The chart is built live from the dashboard's ~1s price ticks while
+// the sheet is open: each tick lands in the current timeframe bucket.
+// These are pure so the merge/bucket rules are unit-tested.
+
+export interface LiveCandle {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+/** Start of the timeframe bucket a unix-seconds timestamp falls in. */
+export function bucketFor(tsSeconds: number, tfSeconds: number): number {
+  return Math.floor(tsSeconds / tfSeconds) * tfSeconds;
+}
+
+/**
+ * Fold one live tick into a candle buffer: update the forming candle
+ * when the tick is in its bucket, otherwise start a new bucket.
+ * bucketVolume is the volume traded inside this bucket so far (day
+ * cumulative volume minus the volume at bucket start); null keeps
+ * the existing volume (volume unknown for this tick).
+ */
+export function applyTickToCandles(
+  candles: LiveCandle[],
+  bucketTime: number,
+  price: number,
+  bucketVolume: number | null,
+): LiveCandle[] {
+  const last = candles[candles.length - 1];
+  if (last && last.time === bucketTime) {
+    return [
+      ...candles.slice(0, -1),
+      {
+        ...last,
+        close: price,
+        high: Math.max(last.high, price),
+        low: Math.min(last.low, price),
+        volume: bucketVolume ?? last.volume,
+      },
+    ];
+  }
+  return [
+    ...candles,
+    { time: bucketTime, open: price, high: price, low: price, close: price, volume: bucketVolume ?? 0 },
+  ];
+}
+
+/**
+ * Merge freshly fetched seed candles into the live buffer. Seed
+ * candles win for CLOSED buckets (their OHLCV is authoritative);
+ * the forming bucket (same time as the buffer's last candle) stays
+ * tick-driven, because the ticks are fresher than the seed fetch;
+ * seed candles newer than the buffer are appended.
+ */
+export function mergeSeedCandles(buffer: LiveCandle[], seed: LiveCandle[]): LiveCandle[] {
+  if (buffer.length === 0) return [...seed];
+  const lastTime = (buffer[buffer.length - 1] as LiveCandle).time;
+  const byTime = new Map<number, LiveCandle>();
+  for (const c of buffer) byTime.set(c.time, c);
+  for (const s of seed) {
+    if (s.time === lastTime) continue;
+    byTime.set(s.time, s);
+  }
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
+}
