@@ -5,9 +5,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  aggregateCandles,
   classifyBusiness,
   countPillars,
   list2VerdictFor,
+  mergeCandlePairs,
+  parseWebullChartData,
+  parseYahooChartData,
   webullRankType,
   inRefreshWindow,
 } from "../build-test/server.mjs";
@@ -101,4 +105,87 @@ test("session logic: pre-market / regular / after-hours by ET", () => {
   assert.equal(inRefreshWindow(new Date("2026-12-03T17:00:00Z")), true);
   assert.equal(inRefreshWindow(new Date("2026-12-05T17:00:00Z")), false); // Saturday
   assert.equal(inRefreshWindow(new Date("2026-12-03T08:00:00Z")), false); // 03:00 ET, before 4 AM
+});
+
+test("chart: Webull .data strings parse to ascending candles, field order time,open,close,high,low", () => {
+  // Real shape from the live endpoint (ISPC, Dec 4): one 1m candle.
+  // "1796400060,2.490,2.540,2.540,2.490,2.470,5487,2.482" must read
+  // open 2.490 / close 2.540 / high 2.540 / low 2.490 — the other
+  // order would put low (2.540) above open (2.490), impossible.
+  const parsed = parseWebullChartData([
+    {
+      tickerId: 950179685,
+      data: [
+        "1796400060,2.490,2.540,2.540,2.490,2.470,5487,2.482",
+        "1796400000,2.470,2.490,2.500,2.460,2.470,3100,2.480",
+      ],
+    },
+  ]);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0]?.time, 1796400000);
+  assert.deepEqual(
+    { open: parsed[0]?.open, close: parsed[0]?.close, high: parsed[0]?.high, low: parsed[0]?.low, volume: parsed[0]?.volume },
+    { open: 2.47, close: 2.49, high: 2.5, low: 2.46, volume: 3100 },
+  );
+  assert.equal(parsed[1]?.close, 2.54);
+  // Malformed rows are dropped, never crash the sheet.
+  assert.deepEqual(parseWebullChartData([{ data: ["bad", "1,2", "", "1796400000,0,0,0,0,0,0,0"] }]), []);
+  assert.deepEqual(parseWebullChartData(null), []);
+  assert.deepEqual(parseWebullChartData({}), []);
+});
+
+test("chart: mergeCandlePairs builds 10s from s5 / 30s from s15", () => {
+  const base = [
+    { time: 100, open: 10, high: 11, low: 9, close: 10.5, volume: 100 },
+    { time: 105, open: 10.5, high: 12, low: 10, close: 11, volume: 200 },
+    { time: 110, open: 11, high: 11.5, low: 10.5, close: 11.2, volume: 50 },
+  ];
+  const merged = mergeCandlePairs(base);
+  assert.equal(merged.length, 2);
+  assert.deepEqual(merged[0], { time: 100, open: 10, high: 12, low: 9, close: 11, volume: 300 });
+  assert.deepEqual(merged[1], { time: 110, open: 11, high: 11.5, low: 10.5, close: 11.2, volume: 50 });
+  assert.deepEqual(mergeCandlePairs([]), []);
+});
+
+test("chart: Yahoo v8 1m JSON parses to ascending candles, null minutes skipped", () => {
+  const parsed = parseYahooChartData({
+    chart: {
+      result: [
+        {
+          timestamp: [1796394600, 1796394660, 1796394720],
+          indicators: {
+            quote: [
+              {
+                open: [347.0, 347.5, null],
+                high: [347.2, 347.8, null],
+                low: [346.9, 347.4, null],
+                close: [347.5, 347.6, null],
+                volume: [1000, 2000, null],
+              },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(parsed[0], { time: 1796394600, open: 347, high: 347.2, low: 346.9, close: 347.5, volume: 1000 });
+  assert.equal(parsed[1]?.close, 347.6);
+  assert.deepEqual(parseYahooChartData({}), []);
+  assert.deepEqual(parseYahooChartData(null), []);
+});
+
+test("chart: aggregateCandles builds 5m buckets from 1m candles", () => {
+  // 09:30, 09:31, 09:32 (same 5m bucket) + 09:35 (next bucket).
+  const m1 = [
+    { time: 1796394600, open: 10, high: 11, low: 9, close: 10.5, volume: 100 },
+    { time: 1796394660, open: 10.5, high: 12, low: 10, close: 11, volume: 200 },
+    { time: 1796394720, open: 11, high: 11.5, low: 10.5, close: 11.2, volume: 50 },
+    { time: 1796394900, open: 11.2, high: 12, low: 11, close: 11.8, volume: 300 },
+  ];
+  const out = aggregateCandles(m1, 300);
+  assert.equal(out.length, 2);
+  assert.deepEqual(out[0], { time: 1796394600, open: 10, high: 12, low: 9, close: 11.2, volume: 350 });
+  assert.deepEqual(out[1], { time: 1796394900, open: 11.2, high: 12, low: 11, close: 11.8, volume: 300 });
+  assert.deepEqual(aggregateCandles([], 300), []);
 });
