@@ -55,7 +55,7 @@ import * as schema from "./schema";
 // scan ever hits Cloudflare's per-request time limit.
 export interface Env {
   DB: D1Database;
-    ASSETS?: Fetcher;
+  ASSETS?: Fetcher;
   HALAL_MAX_PER_SCAN?: string;
   API_TOKEN?: string;
 }
@@ -1569,15 +1569,32 @@ async function fetchWebullDetail(ticker: string): Promise<{
       const n = Number(v);
       return Number.isFinite(n) ? n : null;
     };
-    const price = num(j.close);
+    // Pre-market: Webull's getQuote `close` is the last REGULAR-session
+    // price (verified live Dec 4, 2026: EVRL close $0.4592, +4.36%,
+    // day range $0.39–$0.47, while the ranking, Nasdaq and the
+    // pre-market fields all showed ~$2.01–$2.10, +337–359%). The
+    // pre-market price lives in the `p*` fields (pPrice / pChange /
+    // pChRatio / pHigh / pLow), so use those while the pre-market
+    // session is live (4:00–9:30 AM ET). Regular and after-hours
+    // sessions keep the regular `close` fields unchanged.
+    const preMarket = webullRankType(new Date()) === "preMarket";
+    const pPrice = num(j.pPrice);
+    const usePreMarket = preMarket && pPrice != null;
+    const price = usePreMarket ? pPrice : num(j.close);
     if (price == null) return null;
     return {
       name: typeof hit?.name === "string" ? hit.name : null,
       price,
-      change: num(j.change),
-      changePercent: num(j.changeRatio) != null ? (num(j.changeRatio) as number) * 100 : null,
-      high: num(j.high),
-      low: num(j.low),
+      change: usePreMarket ? num(j.pChange) : num(j.change),
+      changePercent: usePreMarket
+        ? num(j.pChRatio) != null
+          ? (num(j.pChRatio) as number) * 100
+          : null
+        : num(j.changeRatio) != null
+          ? (num(j.changeRatio) as number) * 100
+          : null,
+      high: usePreMarket ? num(j.pHigh) : num(j.high),
+      low: usePreMarket ? num(j.pLow) : num(j.low),
       week52High: num(j.fiftyTwoWkHigh),
       week52Low: num(j.fiftyTwoWkLow),
       marketCap: num(j.marketValue),
