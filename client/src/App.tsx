@@ -90,24 +90,11 @@ function fmtNewsAge(iso: string | null): string {
    the "Webull" web button, copy-ticker and the Nasdaq link,
    and there is still NO top-of-dashboard Webull button. */
 const WEBULL_STOCKS_URL = "https://www.webull.com/quote/us/stocks";
-/* Dec 3, approved after asking: a "Webull Desktop" link sits
-   directly under the "Webull" web button in the detail sheet.
-   It first pointed at Webull's web trading platform per ticker
-   (https://app.webull.com/stocks/<TICKER>) — but the user
-   reported "it open the web but it dose not open the taker", and
-   live verification Dec 3 proved him right: app.webull.com is a
-   single-page workspace that IGNORES any ticker in the URL
-   (/stocks/AAPL, /stocks?symbol=AAPL and /quote/nasdaq-aapl all
-   render the generic workspace on the default IXIC index; the
-   platform's own JS never builds a per-ticker URL and Webull's
-   own quote site links only to the bare /stocks). There is NO
-   per-stock link into app.webull.com. So the Desktop link now
-   opens the same per-stock Webull page the server verifies for
-   the "Webull" button (webullUrl), and this bare platform URL
-   remains only as the fallback for the rare stock whose own
-   page isn't known. A WEB link only: no app-scheme link, no
-   App Store link. */
-const WEBULL_DESKTOP_STOCKS_URL = "https://app.webull.com/stocks";
+/* Dec 4: the "Webull Desktop" button was removed at the user's
+   direction ("Delete Webull desktop"). app.webull.com ignores
+   any ticker in the URL (verified live Dec 3), so it never
+   opened the stock — the detail sheet now keeps only the
+   "Webull" web button and "Copy & Open Webull App". */
 
 function fmtEt(iso: string | null): string {
   if (!iso) return "—";
@@ -586,6 +573,25 @@ function DetailSheet({
       setCopied(false);
     }
   };
+  /* COPY & OPEN WEBULL APP — Dec 4, at the user's direction:
+     copy this stock's ticker, then open the Webull app with the
+     plain webull:// scheme. The ticker is already on the
+     clipboard when the app opens, so in the app he only has to
+     paste it into search ("I only paste"). webull://quote/<TICKER>
+     was tried and proven Dec 4 NOT to switch the ticker — the app
+     just opens wherever it already was — so no ticker goes in the
+     link. No Webull account connection, OAuth or API trading is
+     involved, and no App Store, Shortcuts or Chrome link is used. */
+  const copyAndOpenWebullApp = async () => {
+    try {
+      await navigator.clipboard.writeText(ticker);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+    window.location.href = "webull://";
+  };
   const status = d?.businessStatus ?? row?.businessStatus ?? "unknown";
   const reason = d?.businessReason ?? row?.businessReason ?? "";
   const industry = d?.industry || row?.industry || "";
@@ -967,13 +973,14 @@ function DetailSheet({
               known, it falls back to Webull's US stocks page —
               https://www.webull.com/quote/us/stocks — the direct
               link the user asked for (not the Webull homepage).
-              All three trade buttons use target="webull" (a NAMED
-              tab, Dec 4): the first tap opens one Webull tab and
-              later taps reuse that same already-logged-in tab
+              The Webull website button uses target="webull" (a
+              NAMED tab, Dec 4): the first tap opens one Webull tab
+              and later taps reuse that same already-logged-in tab
               instead of opening a fresh tab that asks to log in
-              again. Do not change it back to _blank. (The "Open in
-              Webull App" button below is the exception: it uses the
-              webull:// app scheme and must NOT target a named tab.) */}
+              again. Do not change it back to _blank. (The "Copy &
+              Open Webull App" button below is the exception: it
+              uses the webull:// app scheme and must NOT target a
+              named tab.) */}
           <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">
             Webull — trade this stock
           </p>
@@ -986,67 +993,36 @@ function DetailSheet({
           >
             Webull <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
           </a>
-          {/* WEBULL DESKTOP — directly under the Webull button, at
-              the user's direction. It used to link to
-              https://app.webull.com/stocks/<TICKER>, but that
-              platform ignores the ticker in the URL and lands on
-              its generic stocks workspace (verified live Dec 3 —
-              see the WEBULL_DESKTOP_STOCKS_URL note above), which
-              is exactly what the user reported. So this link now
-              opens this stock's OWN Webull page — the same
-              server-verified per-stock URL the Webull button
-              above uses — falling back to the bare web trading
-              platform only when no per-stock page is known. A
-              web link only — no app-scheme link. */}
-          <a
-            href={webullWebUrl ?? WEBULL_DESKTOP_STOCKS_URL}
-            target="webull"
-            rel="noreferrer"
-            aria-label="Webull Desktop"
+          {/* COPY & OPEN WEBULL APP — directly under the Webull
+              button, at the user's direction (Dec 4). Copies the
+              ticker, then opens the Webull app with plain
+              webull:// — in the app he only pastes the ticker
+              into search. webull://quote/<TICKER> was tried and
+              proven Dec 4 NOT to switch the ticker, so no ticker
+              goes in the link. webulltrade:// never worked — never
+              use it. A custom-scheme link must NOT target a named
+              browser tab, so this button has no target attribute.
+              No Webull account connection, OAuth or API trading
+              is involved, and no App Store, Shortcuts or Chrome
+              link is used. */}
+          <button
+            type="button"
+            onClick={copyAndOpenWebullApp}
+            aria-label="Copy ticker and open in Webull App"
             className="flex min-h-[52px] items-center justify-center gap-1.5 rounded-2xl bg-[var(--surface2)] px-4 text-base font-bold shadow-md ring-1 ring-inset ring-white/10"
           >
-            Webull Desktop <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
-          </a>
-          {/* OPEN IN WEBULL APP — directly under the Webull Desktop
-              button, at the user's direction (Dec 4: "add a direct
-              link where I can ... take me to Webull app to ... the
-              same taker that I click ... so I can trade as fast as
-              possible"). VERIFIED Dec 4 by the user on his iPhone
-              in Safari with a test page for EHGO: the webull://
-              scheme opens the Webull app to the stock — links 1-4
-              all worked (webull://, webull://quote/EHGO,
-              webull://stock/EHGO, webull://quote?symbol=EHGO).
-              Format used here is #2: webull://quote/<TICKER>.
-              webulltrade://quote/EHGO (test link 5) did NOT work —
-              never use it. The old Universal Link route was wrong:
-              webull.com's apple-app-site-association has NO
-              applinks, so https webull.com links always stay on
-              the website. A custom-scheme link must NOT target a
-              named browser tab, so this button has no target
-              attribute. No Webull account connection, OAuth or
-              API trading is involved, and no App Store, Shortcuts
-              or Chrome link is used. */}
-          <a
-            href={`webull://quote/${ticker}`}
-            rel="noreferrer"
-            aria-label="Open in Webull App"
-            className="flex min-h-[52px] items-center justify-center gap-1.5 rounded-2xl bg-[var(--surface2)] px-4 text-base font-bold shadow-md ring-1 ring-inset ring-white/10"
-          >
-            Open in Webull App <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
-          </a>
-          {/* The three Webull buttons' explanations, behind one
-              chevron instead of three always-visible captions (user,
+            Copy &amp; Open Webull App <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
+          </button>
+          {/* The two Webull buttons' explanations, behind one
+              chevron instead of two always-visible captions (user,
               Dec 4: hide the extra text). The buttons themselves
               are never hidden. */}
           <CollapsibleText title="About the Webull buttons" className="mt-1">
             <p className="text-[12px] leading-relaxed text-[var(--dim)]">
               <strong className="text-[var(--text)]">Webull</strong> opens this stock on the Webull website,
               where you can log in to your account and buy and sell.{" "}
-              <strong className="text-[var(--text)]">Webull Desktop</strong> opens this stock's own page on
-              Webull — the web trading platform has no per-stock link, it always opens on its general stocks
-              page, so this goes to the stock's page instead.{" "}
-              <strong className="text-[var(--text)]">Open in Webull App</strong> opens this stock in the
-              Webull app — if the app doesn't open, tap the Webull button above instead.
+              <strong className="text-[var(--text)]">Copy &amp; Open Webull App</strong> copies the ticker
+              and opens the Webull app — in the app, just paste the ticker into search.
             </p>
           </CollapsibleText>
           {/* Copy-ticker fallback: search the ticker in Webull
