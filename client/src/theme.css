@@ -262,12 +262,12 @@ body {
   align-items: center;
   justify-content: center;
   gap: 2px;
-  min-width: 78px;
-  padding: 5px 10px;
+  min-width: 70px;
+  padding: 4px 8px;
   border-radius: 9px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
   line-height: 1.15;
   border: 1px solid rgba(255, 255, 255, 0.07);
