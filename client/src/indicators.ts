@@ -76,6 +76,15 @@ export function applyTickToCandles(
   bucketVolume: number | null,
 ): LiveCandle[] {
   const last = candles[candles.length - 1];
+  // Dec 4 (FIX 4): a tick for a bucket EARLIER than the buffer's
+  // last candle is stale (clock skew between the chart seed's
+  // exchange timestamps and this device, or a late tick after a
+  // timeframe switch). Appending it would make the buffer
+  // out-of-order — and lightweight-charts THROWS on setData /
+  // update with a time earlier than the last bar, which in React 19
+  // unmounts the whole page (the black screen). Drop it; the seed
+  // owns past buckets.
+  if (last && bucketTime < last.time) return candles;
   if (last && last.time === bucketTime) {
     return [
       ...candles.slice(0, -1),
@@ -110,5 +119,20 @@ export function mergeSeedCandles(buffer: LiveCandle[], seed: LiveCandle[]): Live
     if (s.time === lastTime) continue;
     byTime.set(s.time, s);
   }
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
+}
+
+/**
+ * Sort candles strictly ascending by time and drop duplicate times
+ * (last one wins) — the shape lightweight-charts demands. Call on
+ * every candle list right before setData (Dec 4, FIX 4): a seed or
+ * a merged buffer with an out-of-order or duplicate time makes
+ * setData THROW, and in React 19 an uncaught throw in an effect
+ * unmounts the whole page — the iPhone black screen. This makes a
+ * bad seed structurally unable to throw.
+ */
+export function sortDedupeCandles(candles: LiveCandle[]): LiveCandle[] {
+  const byTime = new Map<number, LiveCandle>();
+  for (const c of candles) byTime.set(c.time, c);
   return [...byTime.values()].sort((a, b) => a.time - b.time);
 }
