@@ -126,6 +126,18 @@ export interface RefreshResponse {
 
 export type ChartTimeframe = "10s" | "15s" | "30s" | "1m" | "5m";
 
+// The latest live price/volume for the ticker whose detail sheet is
+// open, held in a ref (see App.tsx FIX 4, Dec 4). The ~1s liveTick
+// writes here while a sheet is open instead of pushing the whole
+// dashboard into the React Query cache — the chart reads it on its
+// own 1s interval, so the background list never re-renders while
+// the sheet is open.
+export interface SheetTick {
+  price: number;
+  volume: number | null;
+  at: number; // Date.now() ms when the tick landed
+}
+
 export interface ChartCandle {
   time: number; // unix seconds (UTCTimestamp for lightweight-charts)
   open: number;
