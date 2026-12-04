@@ -1174,21 +1174,34 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
 // like in Webull — I want it same"). Webull's app streams its Top
 // Gainers; the closest honest equivalent here is a fast poll: re-fetch
 // ONLY the Webull ranking (two quick requests, short timeout), re-run
-// the business-only screen per row, and rewrite the snapshot in
-// Webull's new order with fresh price / change / % / volume. Sector /
-// industry come from the in-memory Nasdaq map when it is warm, else
-// from the previous snapshot's stored values — business types don't
-// change tick to tick. 5 Pillars enrichment (Webull's own average
-// volume, shares out, newest headline) is carried over per ticker
-// from the previous snapshot: those inputs change slowly and the
-// full scan
-// (scheduled every minute, plus on open) refreshes them — but RVOL is
-// recomputed from the FRESH volume against the stored Webull average
-// volume,
-// and pillar pass/fail is re-judged at read time, so the screen and
+// the business-only screen per row, and return a fresh dashboard
+// built IN MEMORY from the fresh ranking + the previous snapshot's
+// enrichment — with NO D1 write at all.
+//
+// Dec 4 root cause (why this matters): the old tick rewrote the
+// whole snapshot in D1 on every tick — DELETE scanRows + INSERT 200
+// rows + upsert scanMeta, ~201 row-writes per second — which burned
+// through D1's free daily row-write limit in hours. Once the limit
+// was hit every write failed, the snapshot froze at the last good
+// scan, and liveTick threw (silently caught) forever until the limit
+// reset at midnight UTC. The full scan (scheduled, every 5 minutes)
+// is now the ONLY writer of scanRows/scanMeta; a tick only READS
+// the previous snapshot from D1 (reads are cheap and unaffected by
+// the write limit) and falls back to the in-memory lastGoodSnapshot
+// if that read fails — so the feed stays live even on a day the
+// write limit is already exceeded.
+//
+// Sector / industry come from the in-memory Nasdaq map when it is
+// warm, else from the previous snapshot's stored values — business
+// types don't change tick to tick. 5 Pillars enrichment (Webull's
+// own average volume, shares out, newest headline) is carried over
+// per ticker from the previous snapshot: those inputs change slowly
+// and the full scan refreshes them — but RVOL is recomputed from
+// the FRESH volume against the stored Webull average volume, and
+// pillar pass/fail is re-judged at read time, so the screen and
 // the pillars genuinely re-run on every tick. A brand-new qualifier
 // with no enrichment yet shows unchecked pillars until the next full
-// scan (under a minute away) — never passed on a guess.
+// scan — never passed on a guess.
 //
 // Guards: concurrent ticks share one in-flight fetch, and ticks are
 // floored apart so multiple open dashboards can never hammer Webull
@@ -1199,73 +1212,78 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
 // dashboards; if Webull ever answers 429 the floor doubles (up to
 // 6s) and decays back toward 0.4s on each success, so the poll backs
 // off to the fastest interval that stays stable instead of failing.
-let liveTickInFlight: Promise<void> | null = null;
+let liveTickInFlight: Promise<Snapshot | null> | null = null;
 let lastLiveTickAt = 0;
 let liveTickMinGapMs = 400;
 const LIVE_TICK_MIN_GAP_MS = 400;
 const LIVE_TICK_MAX_GAP_MS = 6_000;
 
-async function fetchLiveTick(ctx: Ctx): Promise<void> {
+/** Build a fresh dashboard snapshot from the live Webull ranking.
+ * NEVER writes to D1: it reads the previous snapshot (D1 read, or
+ * the in-memory lastGoodSnapshot when D1 can't be read), carries
+ * over its enrichment, and returns the new snapshot in memory.
+ * Returns null when a tick was skipped by the gap floor and there
+ * is no in-memory snapshot to serve — the caller then falls back
+ * to reading the stored snapshot from D1. */
+async function fetchLiveTick(ctx: Ctx): Promise<Snapshot | null> {
   if (liveTickInFlight) return liveTickInFlight;
-  if (Date.now() - lastLiveTickAt < liveTickMinGapMs) return;
-  liveTickInFlight = (async () => {
+  if (Date.now() - lastLiveTickAt < liveTickMinGapMs) return lastGoodSnapshot;
+  liveTickInFlight = (async (): Promise<Snapshot | null> => {
     try {
+      // First successful rank type only: the session's own list.
+      // (The full scan keeps its fallback across rank types; a tick
+      // that finds its session list empty just serves the stored
+      // snapshot instead of trying every list.)
       const picked = webullRankType(new Date());
-      const candidates: WebullRankType[] = [picked, "1d", "preMarket", "afterMarket"].filter(
-        (v, i, a) => a.indexOf(v) === i,
-      ) as WebullRankType[];
-
-      let usedRank: WebullRankType = picked;
-      let ranked: RawRow[] = [];
-      let lastError: unknown = null;
-      for (const rt of candidates) {
-        try {
-          const rows = await fetchWebullRanking(rt, 8_000);
-          if (rows.length > ranked.length) {
-            ranked = rows;
-            usedRank = rt;
-          }
-          if (rows.length >= 10) {
-            ranked = rows;
-            usedRank = rt;
-            break;
-          }
-        } catch (e) {
-          lastError = e;
-        }
-      }
-      if (ranked.length === 0) {
+      let ranked: RawRow[];
+      try {
+        ranked = await fetchWebullRanking(picked, 8_000);
+      } catch (e) {
         // Rate-limited: widen the floor so the next ticks slow down
         // instead of hammering a throttled endpoint.
-        if (lastError instanceof Error && /returned 429/.test(lastError.message)) {
+        if (e instanceof Error && /returned 429/.test(e.message)) {
           liveTickMinGapMs = Math.min(LIVE_TICK_MAX_GAP_MS, liveTickMinGapMs * 2);
         }
-        throw lastError instanceof Error ? lastError : new Error("Webull Top Gainers returned no rows");
+        throw e;
       }
+      if (ranked.length === 0) {
+        throw new Error("Webull Top Gainers returned no rows");
+      }
+      const usedRank = picked;
       // Healthy tick: ease the floor back toward the fast 0.4s.
       if (liveTickMinGapMs > LIVE_TICK_MIN_GAP_MS) {
         liveTickMinGapMs = Math.max(LIVE_TICK_MIN_GAP_MS, liveTickMinGapMs / 2);
       }
 
       const db = ctx.db;
-      const prevRows = await db.select().from(schema.scanRows);
-      const prevByTicker = new Map(prevRows.map((r) => [r.ticker, r]));
-      const overrideRows = await db.select().from(schema.businessOverrides);
-      const overrideMap = new Map(overrideRows.map((o) => [o.ticker, { status: o.status, reason: o.reason }]));
+      // Previous snapshot: a D1 READ (cheap; unaffected by the
+      // row-write limit). If D1 can't be read, use the in-memory
+      // copy held in this isolate — the tick still serves fresh
+      // prices either way.
+      let prev: Snapshot | null = null;
+      try {
+        prev = await loadSnapshotFromDb(db);
+      } catch {
+        prev = lastGoodSnapshot;
+      }
+      const prevByTicker = new Map((prev?.rows ?? []).map((r) => [r.ticker, r]));
+      const overrideMap = new Map(
+        (prev?.overrides ?? []).map((o) => [o.ticker, { status: o.status, reason: o.reason }]),
+      );
       const bizMap =
         bizCache && Date.now() - bizCache.at < 15 * 60_000 ? bizCache.map : new Map<string, BizInfo>();
 
-      // The whole ranking is stored, unfiltered by price (neither
+      // The whole ranking is kept, unfiltered by price (neither
       // list has a price rule); totalInRange keeps counting the
       // $1-$20 names as a stored stat only — nothing filters on it.
       const totalInRange = ranked.filter((r) => r.price >= 1 && r.price <= 20).length;
       const top: CleanRow[] = ranked.slice(0, MAX_STORED_ROWS).map((r) => {
-        const prev = prevByTicker.get(r.ticker);
+        const prevRow = prevByTicker.get(r.ticker);
         const biz =
           bizMap.get(r.ticker) ??
-          (prev ? { sector: prev.sector, industry: prev.industry } : { sector: "", industry: "" });
+          (prevRow ? { sector: prevRow.sector, industry: prevRow.industry } : { sector: "", industry: "" });
         const verdict = classifyBusiness(r.ticker, r.name, biz.sector, biz.industry, overrideMap.get(r.ticker));
-        const avgVol = prev?.avgVol ?? null;
+        const avgVol = prevRow?.avgVol ?? null;
         return {
           ticker: r.ticker,
           name: r.name,
@@ -1280,64 +1298,36 @@ async function fetchLiveTick(ctx: Ctx): Promise<void> {
           businessStatus: verdict.status,
           businessReason: verdict.reason,
           avgVol,
-          rvol: avgVol && avgVol > 0 ? r.volume / avgVol : (prev?.rvol ?? null),
-          sharesOut: prev?.sharesOut ?? null,
-          newsTitle: prev?.newsTitle ?? null,
-          newsUrl: prev?.newsUrl ?? null,
-          newsAt: prev?.newsAt ?? null,
+          rvol: avgVol && avgVol > 0 ? r.volume / avgVol : (prevRow?.rvol ?? null),
+          sharesOut: prevRow?.sharesOut ?? null,
+          newsTitle: prevRow?.newsTitle ?? null,
+          newsUrl: prevRow?.newsUrl ?? null,
+          newsAt: prevRow?.newsAt ?? null,
           // MX / Musaffa / Zoya verdicts only change when a source
           // re-screens (about quarterly) — ticks carry them over;
           // the full scan refreshes them.
-          mxStatus: prev ? toSourceStatus(prev.mxStatus) : "unknown",
-          mxAt: prev?.mxAt ?? null,
-          musaffaStatus: prev ? toSourceStatus(prev.musaffaStatus) : "unknown",
-          musaffaAt: prev?.musaffaAt ?? null,
-          zoyaStatus: prev ? toSourceStatus(prev.zoyaStatus) : "unknown",
-          zoyaAt: prev?.zoyaAt ?? null,
+          mxStatus: prevRow ? toSourceStatus(prevRow.mxStatus) : "unknown",
+          mxAt: prevRow?.mxAt ?? null,
+          musaffaStatus: prevRow ? toSourceStatus(prevRow.musaffaStatus) : "unknown",
+          musaffaAt: prevRow?.musaffaAt ?? null,
+          zoyaStatus: prevRow ? toSourceStatus(prevRow.zoyaStatus) : "unknown",
+          zoyaAt: prevRow?.zoyaAt ?? null,
         };
       });
 
-      const statements: BatchItem<"sqlite">[] = [
-        db.delete(schema.scanRows),
-        db
-          .insert(schema.scanMeta)
-          .values({ id: 1, asOf: new Date(), totalInRange, gainersCount: ranked.length, source: usedRank })
-          .onConflictDoUpdate({
-            target: schema.scanMeta.id,
-            set: { asOf: new Date(), totalInRange, gainersCount: ranked.length, source: usedRank },
-          }),
-        ...top.map((c) =>
-          db.insert(schema.scanRows).values({
-            ticker: c.ticker,
-            name: c.name,
-            price: c.price,
-            change: c.change,
-            pctChange: c.pctChange,
-            volume: c.volume,
-            marketCap: c.marketCap,
-            nasdaqPath: c.nasdaqPath,
-            sector: c.sector,
-            industry: c.industry,
-            businessStatus: c.businessStatus,
-            businessReason: c.businessReason,
-            avgVol: c.avgVol,
-            rvol: c.rvol,
-            sharesOut: c.sharesOut,
-            newsTitle: c.newsTitle,
-            newsUrl: c.newsUrl,
-            newsAt: c.newsAt,
-            mxStatus: c.mxStatus,
-            mxAt: c.mxAt,
-            musaffaStatus: c.musaffaStatus,
-            musaffaAt: c.musaffaAt,
-            zoyaStatus: c.zoyaStatus,
-            zoyaAt: c.zoyaAt,
-          }),
-        ),
-      ];
-      const [first, ...rest] = statements;
-      if (first) await db.batch([first, ...rest]);
+      const snap: Snapshot = {
+        asOf: new Date(),
+        totalInRange,
+        gainersCount: ranked.length,
+        source: usedRank,
+        rows: top,
+        halalTickers: prev?.halalTickers ?? [],
+        starredTickers: prev?.starredTickers ?? [],
+        overrides: prev?.overrides ?? [],
+      };
+      lastGoodSnapshot = snap;
       lastLiveTickAt = Date.now();
+      return snap;
     } finally {
       liveTickInFlight = null;
     }
@@ -1355,8 +1345,36 @@ function toBusinessStatus(v: string): BusinessStatus {
   return v === "clean" || v === "haram" ? v : "unknown";
 }
 
-async function readDashboard(ctx: Ctx) {
-  const db = ctx.db;
+// ---------- dashboard snapshot ----------
+//
+// The snapshot is the unit the UI renders: the stored scan (meta +
+// rows) plus the small user tables (halal list, stars, overrides).
+// It lives in D1 (written ONLY by the full scan) AND in an in-memory
+// copy in this Worker isolate (lastGoodSnapshot), so a live tick can
+// still serve fresh prices when D1 is temporarily unreadable — and,
+// since Dec 4, when D1's free daily row-write limit is already
+// exceeded: a live tick NEVER writes to D1 (see fetchLiveTick), it
+// just rebuilds a snapshot in memory from the fresh Webull ranking
+// + the previous snapshot's enrichment.
+type SnapshotRow = CleanRow;
+type Snapshot = {
+  asOf: Date | null;
+  totalInRange: number;
+  gainersCount: number;
+  source: string;
+  rows: SnapshotRow[];
+  halalTickers: string[];
+  starredTickers: string[];
+  overrides: { ticker: string; status: "clean" | "haram"; reason: string }[];
+};
+
+/** Last good snapshot held in this isolate's memory. A live tick
+ * refreshes it from the fresh Webull ranking; every dashboard read
+ * refreshes it from D1. It is the fallback when D1 can't be read. */
+let lastGoodSnapshot: Snapshot | null = null;
+
+/** Read the stored snapshot from D1. Reads only — no writes. */
+async function loadSnapshotFromDb(db: Db): Promise<Snapshot> {
   const metaRows = await db.select().from(schema.scanMeta).limit(1);
   const meta = metaRows[0];
   const rows = await db
@@ -1365,14 +1383,59 @@ async function readDashboard(ctx: Ctx) {
     .orderBy(asc(schema.scanRows.id))
     .limit(MAX_STORED_ROWS);
   const halal = await db.select().from(schema.halalTickers).orderBy(asc(schema.halalTickers.ticker));
-  const halalSet = new Set(halal.map((h) => h.ticker));
   const stars = await db.select().from(schema.starred);
-  const starSet = new Set(stars.map((s) => s.ticker));
   const overrides = await db.select().from(schema.businessOverrides).orderBy(asc(schema.businessOverrides.ticker));
+  return {
+    asOf: meta ? meta.asOf : null,
+    totalInRange: meta?.totalInRange ?? 0,
+    gainersCount: meta?.gainersCount ?? 0,
+    source: meta?.source ?? "1d",
+    rows: rows.map((r) => ({
+      ticker: r.ticker,
+      name: r.name,
+      price: r.price,
+      change: r.change,
+      pctChange: r.pctChange,
+      volume: r.volume,
+      marketCap: r.marketCap,
+      nasdaqPath: r.nasdaqPath,
+      sector: r.sector,
+      industry: r.industry,
+      businessStatus: toBusinessStatus(r.businessStatus),
+      businessReason: r.businessReason,
+      avgVol: r.avgVol,
+      rvol: r.rvol,
+      sharesOut: r.sharesOut,
+      newsTitle: r.newsTitle,
+      newsUrl: r.newsUrl,
+      newsAt: r.newsAt,
+      mxStatus: toSourceStatus(r.mxStatus),
+      mxAt: r.mxAt,
+      musaffaStatus: toSourceStatus(r.musaffaStatus),
+      musaffaAt: r.musaffaAt,
+      zoyaStatus: toSourceStatus(r.zoyaStatus),
+      zoyaAt: r.zoyaAt,
+    })),
+    halalTickers: halal.map((h) => h.ticker),
+    starredTickers: stars.map((st) => st.ticker),
+    overrides: overrides.map((o) => ({
+      ticker: o.ticker,
+      status: o.status as "clean" | "haram",
+      reason: o.reason,
+    })),
+  };
+}
 
-  const gainThreshold = pillarGainThreshold(meta?.source ?? "1d");
+/** Render the dashboard JSON from any snapshot — stored (D1) or
+ * freshly built in memory by a live tick. Pure computation: no
+ * network, no D1 access of any kind. */
+function buildDashboardFromSnapshot(snap: Snapshot) {
+  lastGoodSnapshot = snap;
+  const halalSet = new Set(snap.halalTickers);
+  const starSet = new Set(snap.starredTickers);
+  const gainThreshold = pillarGainThreshold(snap.source);
   const nowMs = Date.now();
-  const toOut = (r: (typeof rows)[number]): ScanRowOut => {
+  const toOut = (r: SnapshotRow): ScanRowOut => {
     const l2 = list2VerdictFor({
       mxStatus: toSourceStatus(r.mxStatus),
       mxAt: r.mxAt,
@@ -1427,7 +1490,7 @@ async function readDashboard(ctx: Ctx) {
     return out;
   };
 
-  const all = rows.map(toOut);
+  const all = snap.rows.map(toOut);
   const clean = all.filter((r) => r.businessStatus === "clean");
   // The 5 Pillars list: business-clean AND all five pillars passed,
   // still in Webull's ranking order. (The pillar set itself includes
@@ -1454,10 +1517,10 @@ async function readDashboard(ctx: Ctx) {
   const list2FilteredCount = list2Filtered.length;
   const list2PillarMovers = list2Main.filter((r) => r.pillarsPassed === 5);
   return {
-    asOf: meta ? meta.asOf.toISOString() : null,
-    sourceLabel: sourceLabelFor(meta?.source ?? "1d"),
-    totalInRange: meta?.totalInRange ?? 0,
-    gainersCount: meta?.gainersCount ?? 0,
+    asOf: snap.asOf ? snap.asOf.toISOString() : null,
+    sourceLabel: sourceLabelFor(snap.source),
+    totalInRange: snap.totalInRange,
+    gainersCount: snap.gainersCount,
     cleanCount: clean.length,
     haramCount: all.filter((r) => r.businessStatus === "haram").length,
     unknownCount: all.filter((r) => r.businessStatus === "unknown").length,
@@ -1479,9 +1542,9 @@ async function readDashboard(ctx: Ctx) {
     list2Filtered: list2Filtered.slice(0, 50),
     list2PillarCount: list2PillarMovers.length,
     list2PillarMovers: list2PillarMovers.slice(0, 30),
-    overrides: overrides.map((o) => ({ ticker: o.ticker, status: o.status, reason: o.reason })),
-    halalCount: halal.length,
-    halalTickers: halal.map((h) => h.ticker),
+    overrides: snap.overrides,
+    halalCount: snap.halalTickers.length,
+    halalTickers: snap.halalTickers,
     starredTickers: [...starSet],
     marketOpen: marketOpen(new Date()),
     // True while any Webull ranking session is live (Mon-Fri 4:00 AM-
@@ -1493,6 +1556,10 @@ async function readDashboard(ctx: Ctx) {
     // instead of claiming the fast cadence.
     liveBackedOff: liveTickMinGapMs > LIVE_TICK_MIN_GAP_MS,
   };
+}
+
+async function readDashboard(ctx: Ctx) {
+  return buildDashboardFromSnapshot(await loadSnapshotFromDb(ctx.db));
 }
 
 const dashboardResponse = z.object({
@@ -1650,26 +1717,32 @@ export const Actions: Record<string, ActionDef> = {
 
   liveTick: ({
     description:
-      "The Webull-like live update: re-fetches Webull's Top Gainers ranking right now (fast path — ranking only, business screen re-run from the cached Nasdaq business map, 5 Pillars enrichment carried over with RVOL recomputed from the fresh volume), stores the fresh full-ranking snapshot (no price filter — neither List 1 nor List 2 has a price rule), and returns the full dashboard so an open page updates in place. The client polls this every ~1 second while the page is open during a live session (Mon-Fri 4:00 AM-8:00 PM ET); outside that window it just returns the stored dashboard. If Webull doesn't answer, the last good snapshot is returned with its real asOf so the page shows the delay honestly instead of blanking.",
+      "The Webull-like live update: re-fetches Webull's Top Gainers ranking right now (fast path — ranking only, business screen re-run from the cached Nasdaq business map, 5 Pillars enrichment carried over with RVOL recomputed from the fresh volume) and returns the full dashboard built IN MEMORY from that fresh ranking — NO D1 write on a tick (since Dec 4: the old tick rewrote the whole snapshot in D1 every second and burned through D1's free daily row-write limit, freezing the feed; only the scheduled full scan writes now). No price filter — neither List 1 nor List 2 has a price rule. The client polls this every ~1 second while the page is open during a live session (Mon-Fri 4:00 AM-8:00 PM ET); outside that window it just returns the stored dashboard. If Webull doesn't answer, the last good snapshot is returned with its real asOf so the page shows the delay honestly instead of blanking.",
     request: z.object({}),
     response: dashboardResponse,
     async handler(ctx): Promise<z.infer<typeof dashboardResponse>> {
       if (inActiveSession(new Date())) {
         try {
-          await fetchLiveTick(ctx);
+          const snap = await fetchLiveTick(ctx);
+          if (snap) return buildDashboardFromSnapshot(snap);
         } catch {
-          // Keep serving the last good snapshot (labeled with its asOf);
-          // the client's LIVE age counter keeps climbing, which is the
-          // honest signal that the feed is delayed.
+          // Fall through to the stored snapshot below.
         }
       }
-      return readDashboard(ctx);
+      try {
+        return readDashboard(ctx);
+      } catch (e) {
+        // D1 unreadable too: serve the last good snapshot held in
+        // this isolate's memory rather than failing outright.
+        if (lastGoodSnapshot) return buildDashboardFromSnapshot(lastGoodSnapshot);
+        throw e;
+      }
     },
   }),
 
   refreshScan: ({
     description:
-      "Re-fetches Webull's Top Gainers ranking (session-aware: pre-market / today / after-hours), re-runs the business-only halal screen, and stores a fresh full-ranking snapshot in Webull's order (no price filter at store time or read time — neither List 1 nor List 2 has a price rule). A schedule runs it every minute so the snapshot stays fresh through market hours (weekdays 9:30 AM-4:00 PM ET), and the dashboard also fires it the moment it opens; scheduled runs outside 4:00 AM-8:00 PM ET on weekdays are skipped.",
+      "Re-fetches Webull's Top Gainers ranking (session-aware: pre-market / today / after-hours), re-runs the business-only halal screen, and stores a fresh full-ranking snapshot in Webull's order (no price filter at store time or read time — neither List 1 nor List 2 has a price rule). A schedule runs it every 5 minutes so the snapshot stays fresh through market hours (weekdays 9:30 AM-4:00 PM ET), and the dashboard also fires it the moment it opens; scheduled runs outside 4:00 AM-8:00 PM ET on weekdays are skipped.",
     request: z.object({
       source: z.enum(["manual", "scheduled"]).default("manual"),
     }),
