@@ -115,6 +115,24 @@ export interface RefreshResponse {
   stored: number;
 }
 
+export type ChartTimeframe = "10s" | "15s" | "30s" | "1m" | "5m";
+
+export interface ChartCandle {
+  time: number; // unix seconds (UTCTimestamp for lightweight-charts)
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface ChartResponse {
+  ticker: string;
+  timeframe: ChartTimeframe;
+  candles: ChartCandle[];
+  asOf: string | null;
+}
+
 export interface SweepResponse {
   ok: boolean;
   checkedTickers: number;
