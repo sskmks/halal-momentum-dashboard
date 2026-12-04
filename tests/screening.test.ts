@@ -8,7 +8,10 @@ import {
   aggregateCandles,
   classifyBusiness,
   countPillars,
+  historyBaseStamps,
   list2VerdictFor,
+  mergeBaseCandlesInto,
+  mergeCandleLists,
   mergeCandlePairs,
   parseWebullChartData,
   parseYahooChartData,
@@ -188,4 +191,55 @@ test("chart: aggregateCandles builds 5m buckets from 1m candles", () => {
   assert.deepEqual(out[0], { time: 1796394600, open: 10, high: 12, low: 9, close: 11.2, volume: 350 });
   assert.deepEqual(out[1], { time: 1796394900, open: 11.2, high: 12, low: 11, close: 11.8, volume: 300 });
   assert.deepEqual(aggregateCandles([], 300), []);
+});
+
+test("history stamps: 10s targets are 10s-aligned, two s5 stamps each, no future stamps", () => {
+  const nowSec = 1796402407; // 11:40:07 — current 10s bucket starts 1796402400
+  const stamps = historyBaseStamps(nowSec, 10, 5);
+  assert.equal(stamps.length, 120);
+  assert.equal(stamps[0], 1796402400 - 590);
+  // nowSec is 7s into the forming bucket, so its second s5 stamp
+  // (…405) has already started and is fetchable.
+  assert.equal(stamps[stamps.length - 1], 1796402405);
+  // 2s into the forming bucket the T+5 stamp is still in the future
+  // and must be dropped.
+  assert.equal(historyBaseStamps(1796402402, 10, 5).length, 119);
+  assert.equal(historyBaseStamps(1796402402, 10, 5)[119 - 1], 1796402400);
+  for (let i = 0; i < stamps.length; i += 2) {
+    assert.equal(stamps[i] % 10, 0, `stamp ${stamps[i]} is a 10s bucket start`);
+    assert.equal(stamps[i + 1], stamps[i] + 5);
+  }
+});
+
+test("history stamps: 15s is one stamp per bucket, 30s is two s15 stamps per bucket", () => {
+  const nowSec = 1796402415;
+  assert.equal(historyBaseStamps(nowSec, 15, 15).length, 40);
+  const thirty = historyBaseStamps(nowSec, 30, 15);
+  assert.equal(thirty.length, 40);
+  for (let i = 0; i < thirty.length; i += 2) {
+    assert.equal(thirty[i] % 30, 0, `stamp ${thirty[i]} is a 30s bucket start`);
+    assert.equal(thirty[i + 1], thirty[i] + 15);
+  }
+});
+
+test("merge candle lists: dedupes by time, incoming wins, sorted", () => {
+  const a = { time: 100, open: 1, high: 1, low: 1, close: 1, volume: 10 };
+  const b = { time: 110, open: 2, high: 2, low: 2, close: 2, volume: 20 };
+  const bNew = { time: 110, open: 3, high: 3, low: 3, close: 3, volume: 30 };
+  const c = { time: 120, open: 4, high: 4, low: 4, close: 4, volume: 40 };
+  const out = mergeCandleLists([b, a], [c, bNew]);
+  assert.deepEqual(out.map((x) => x.time), [100, 110, 120]);
+  assert.equal(out[1].close, 3);
+});
+
+test("merge base candles into 10s: aligned buckets, open=first, close=last, high/low/volume merged, gaps skipped", () => {
+  const base = [
+    { time: 100, open: 10, high: 11, low: 9, close: 10.5, volume: 100 },
+    { time: 105, open: 10.5, high: 12, low: 10, close: 11, volume: 200 },
+    { time: 115, open: 11, high: 11.5, low: 10.5, close: 11.2, volume: 50 }, // lone second half of the 110 bucket
+  ];
+  const out = mergeBaseCandlesInto(base, 10);
+  assert.equal(out.length, 2);
+  assert.deepEqual(out[0], { time: 100, open: 10, high: 12, low: 9, close: 11, volume: 300 });
+  assert.deepEqual(out[1], { time: 110, open: 11, high: 11.5, low: 10.5, close: 11.2, volume: 50 });
 });
