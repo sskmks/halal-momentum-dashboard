@@ -959,7 +959,9 @@ function DetailSheet({
               tab, Dec 4): the first tap opens one Webull tab and
               later taps reuse that same already-logged-in tab
               instead of opening a fresh tab that asks to log in
-              again. Do not change it back to _blank. */}
+              again. Do not change it back to _blank. (The "Open in
+              Webull App" button below is the exception: it uses the
+              webull:// app scheme and must NOT target a named tab.) */}
           <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">
             Webull — trade this stock
           </p>
@@ -1005,20 +1007,23 @@ function DetailSheet({
               button, at the user's direction (Dec 4: "add a direct
               link where I can ... take me to Webull app to ... the
               same taker that I click ... so I can trade as fast as
-              possible"). There is NO documented public Webull
-              app-scheme deep link, so none is used here. The reliable
-              iOS route is a Universal Link: this is a plain https
-              link to the SAME per-stock Webull page the Webull
-              button above uses (webullUrl, falling back to the US
-              stocks page). Opened in Safari, iOS hands it to the
-              installed Webull app, which opens on that same stock,
-              already logged in, with the user's own layout — no
-              Webull account connection, OAuth or API trading is
-              involved, and no app-scheme, App Store, Shortcuts
+              possible"). VERIFIED Dec 4 by the user on his iPhone
+              in Safari with a test page for EHGO: the webull://
+              scheme opens the Webull app to the stock — links 1-4
+              all worked (webull://, webull://quote/EHGO,
+              webull://stock/EHGO, webull://quote?symbol=EHGO).
+              Format used here is #2: webull://quote/<TICKER>.
+              webulltrade://quote/EHGO (test link 5) did NOT work —
+              never use it. The old Universal Link route was wrong:
+              webull.com's apple-app-site-association has NO
+              applinks, so https webull.com links always stay on
+              the website. A custom-scheme link must NOT target a
+              named browser tab, so this button has no target
+              attribute. No Webull account connection, OAuth or
+              API trading is involved, and no App Store, Shortcuts
               or Chrome link is used. */}
           <a
-            href={webullWebUrl ?? WEBULL_STOCKS_URL}
-            target="webull"
+            href={`webull://quote/${ticker}`}
             rel="noreferrer"
             aria-label="Open in Webull App"
             className="flex min-h-[52px] items-center justify-center gap-1.5 rounded-2xl bg-[var(--surface2)] px-4 text-base font-bold shadow-md ring-1 ring-inset ring-white/10"
@@ -1026,8 +1031,8 @@ function DetailSheet({
             Open in Webull App <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
           </a>
           <p className="text-[12px] leading-relaxed text-[var(--dim)]">
-            Opens this stock in the Webull app (Safari). If the app doesn't open, tap the Webull button
-            above instead.
+            Opens this stock in the Webull app. If the app doesn't open, tap the Webull button above
+            instead.
           </p>
           {/* Copy-ticker fallback: search the ticker in Webull
               yourself if the web page doesn't load. */}
