@@ -13,6 +13,8 @@
 //   type Dash = ApiResponse<typeof api, "getDashboard">;
 
 import type {
+  ChartResponse,
+  ChartTimeframe,
   DashboardResponse,
   RefreshResponse,
   SweepResponse,
@@ -58,6 +60,7 @@ export const api = {
   clearHalalList: (args: Record<string, never> = {}) => call<{ ok: true }>("clearHalalList", args),
   toggleStar: (args: { ticker: string }) => call<{ starred: boolean }>("toggleStar", args),
   getTickerDetail: (args: { ticker: string }) => call<TickerDetail>("getTickerDetail", args),
+  getChart: (args: { ticker: string; timeframe: ChartTimeframe }) => call<ChartResponse>("getChart", args),
 };
 
 // Same helper shape the original api.ts exported, so App.tsx's
