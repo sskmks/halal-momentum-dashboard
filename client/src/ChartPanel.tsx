@@ -27,7 +27,11 @@
 // formula — see indicators.ts). VWAP accumulates from the first
 // candle of the fetched session (intraday only). An EMA with fewer
 // than N candles simply doesn't draw — never a crash. A small
-// legend over the chart shows each line's color and live value.
+// legend over the chart shows each line Robinhood-style
+// ("EMA (9) 452.05") with live values. A countdown next to the Live
+// indicator shows the seconds left in the current candle (M:SS),
+// and an OHLCV row above the chart shows the forming candle's
+// O / H / L / C / V live with every tick.
 
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -64,9 +68,9 @@ const TF_SECONDS: Record<ChartTimeframe, number> = {
 const CHART_HEIGHT = 260;
 
 const LINES = [
-  { key: "ema5", label: "EMA5", color: "#12d69a", period: 5 },
-  { key: "ema9", label: "EMA9", color: "#f7a832", period: 9 },
-  { key: "ema20", label: "EMA20", color: "#ff6363", period: 20 },
+  { key: "ema5", label: "EMA (5)", color: "#12d69a", period: 5 },
+  { key: "ema9", label: "EMA (9)", color: "#f7a832", period: 9 },
+  { key: "ema20", label: "EMA (20)", color: "#ff6363", period: 20 },
   { key: "vwap", label: "VWAP", color: "#ffffff", period: 0 },
 ] as const;
 
@@ -119,6 +123,25 @@ export function ChartPanel({
     vwap: null,
   });
   const [candleCount, setCandleCount] = useState(0);
+  // OHLCV of the current forming candle (last candle of the active
+  // timeframe's buffer), for the readout row above the chart. Null
+  // until the first candle exists — the row shows dashes then.
+  const [ohlcv, setOhlcv] = useState<{
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+  } | null>(null);
+  // Wall clock, ticking every second, for the candle countdown.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Countdown: seconds left in the current candle, M:SS (e.g. "0:08"
+  // on 10s, "4:17" on 5m). Aligned to the active timeframe's bucket
+  // via wall-clock time, so it follows timeframe switches instantly.
+  const tfSeconds = TF_SECONDS[timeframe];
+  const countdownRemain = tfSeconds - (Math.floor(nowMs / 1000) % tfSeconds);
+  const countdown = `${Math.floor(countdownRemain / 60)}:${String(countdownRemain % 60).padStart(2, "0")}`;
 
   const chartQuery = useQuery({
     queryKey: ["chart", ticker, timeframe],
@@ -128,6 +151,12 @@ export function ChartPanel({
     // never hammers Yahoo or Webull.
     refetchInterval: 5_000,
   });
+
+  // Tick the wall clock once a second so the countdown moves.
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   // Create the chart once (black background, dashboard gain/loss candles).
   useEffect(() => {
@@ -206,6 +235,18 @@ export function ChartPanel({
     }
     setLegend(latest);
     setCandleCount(list.length);
+    const lastCandle = list[list.length - 1];
+    setOhlcv(
+      lastCandle
+        ? {
+            open: lastCandle.open,
+            high: lastCandle.high,
+            low: lastCandle.low,
+            close: lastCandle.close,
+            volume: lastCandle.volume,
+          }
+        : null,
+    );
     if (bars.length > 0) chartRef.current?.timeScale().scrollToRealTime();
   };
 
@@ -250,6 +291,13 @@ export function ChartPanel({
     if (!candleSeries) return;
     const updated = next[next.length - 1];
     if (!updated) return;
+    setOhlcv({
+      open: updated.open,
+      high: updated.high,
+      low: updated.low,
+      close: updated.close,
+      volume: updated.volume,
+    });
     candleSeries.update({
       time: updated.time as UTCTimestamp,
       open: updated.open,
@@ -305,6 +353,43 @@ export function ChartPanel({
             aria-hidden
           />
           {chartQuery.isFetching ? "Updating" : "Live"}
+          {/* Countdown to the current candle's close (M:SS), ticking
+              every second — Robinhood shows "0:08" next to the price. */}
+          <span
+            className="num rounded-md px-1.5 py-0.5 normal-case tracking-normal"
+            style={{ background: "rgba(18,214,154,0.15)", color: "#12d69a" }}
+            aria-label={`Candle closes in ${countdown}`}
+          >
+            {countdown}
+          </span>
+        </span>
+      </div>
+      {/* OHLCV of the forming candle, Robinhood style: "O 452.04
+          H 452.04 L 451.72 C 451.88 V 2,074" — live with every tick,
+          dashes until the first candle exists. */}
+      <div className="mb-2 flex flex-wrap gap-x-3 gap-y-0.5 text-[13px]" aria-label="Current candle OHLCV">
+        {(
+          [
+            ["O", ohlcv?.open],
+            ["H", ohlcv?.high],
+            ["L", ohlcv?.low],
+            ["C", ohlcv?.close],
+          ] as const
+        ).map(([label, v]) => (
+          <span key={label} className="flex items-baseline gap-1">
+            <span className="font-semibold text-[var(--dim)]">{label}</span>
+            <span className="num font-bold text-[var(--text)]">
+              {v != null && Number.isFinite(v) ? v.toFixed(2) : "—"}
+            </span>
+          </span>
+        ))}
+        <span className="flex items-baseline gap-1">
+          <span className="font-semibold text-[var(--dim)]">V</span>
+          <span className="num font-bold text-[var(--text)]">
+            {ohlcv != null
+              ? ohlcv.volume.toLocaleString("en-US", { maximumFractionDigits: 0 })
+              : "—"}
+          </span>
         </span>
       </div>
       <div className="relative overflow-hidden rounded-2xl ring-1 ring-inset ring-white/10" style={{ background: "#000000" }}>
@@ -313,9 +398,10 @@ export function ChartPanel({
           <div className="pointer-events-none absolute left-2 top-2 flex flex-wrap gap-x-3 gap-y-0.5 rounded-lg bg-black/60 px-2 py-1 text-[11px] font-semibold">
             {LINES.map((line) => (
               <span key={line.key} className="flex items-center gap-1">
-                <span className="inline-block h-[3px] w-3 rounded-full" style={{ background: line.color }} aria-hidden />
-                <span style={{ color: line.color }}>{line.label}</span>
-                <span className="num text-white">{fmtLine(legend[line.key])}</span>
+                <span className="text-white/85">{line.label}</span>
+                <span className="num" style={{ color: line.color }}>
+                  {fmtLine(legend[line.key])}
+                </span>
               </span>
             ))}
           </div>
