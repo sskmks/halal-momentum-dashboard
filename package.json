@@ -8,9 +8,10 @@
     "recharts": "2.15.3",
     "zod": "4.4.3"
   },
-  "description": "Halal momentum stock dashboard (Webull Top Gainers, business-only halal screen, 5 Pillars) \u2014 standalone Cloudflare Pages + Workers + D1 build.",
+  "description": "Halal momentum stock dashboard (Webull Top Gainers, business-only halal screen, 5 Pillars) — standalone Cloudflare Pages + Workers + D1 build.",
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261201.1",
+    "@tailwindcss/vite": "^4.1.13",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "^4.4.1",
