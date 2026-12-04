@@ -366,3 +366,39 @@ body {
 .app-root {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
+
+/* ---- Laptop view (user, Dec 4: on his laptop the dashboard still
+   looks like a phone layout — he wants a switch for a proper
+   full-screen desktop look). Phone mode is the default narrow
+   layout and is untouched. Laptop mode is switched on by the
+   .view-laptop class on the app root (Phone / Laptop switch in
+   App.tsx, remembered per device in localStorage): the page goes
+   full-width, the hero and detail sheet get room to breathe, and
+   list rows get wider padding so more stocks fit per screen.
+   Layout only — no data, lists, rules or buttons change. */
+.view-laptop .sheet-3d {
+  max-width: 44rem;
+}
+.view-laptop .hero-3d {
+  padding: 2rem;
+}
+/* Only the hero ticker (the text-[38px] span) gets bigger — the
+   price and the footer row share the .num class, so they are
+   deliberately left alone. */
+.view-laptop .hero-3d span[class*="text-[38px]"] {
+  font-size: 44px;
+}
+.view-laptop .row-3d {
+  padding-top: 1rem;
+  padding-bottom: 1rem;
+}
+.view-laptop .card-3d .flex.items-stretch > button {
+  padding-left: 1.5rem;
+  padding-right: 1.5rem;
+}
+.view-laptop .stat-3d {
+  padding: 1rem 1.25rem;
+}
+.view-laptop .stat-3d .num {
+  font-size: 28px;
+}
