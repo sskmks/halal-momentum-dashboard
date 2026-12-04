@@ -105,7 +105,10 @@ export default {
       }
       return runAction(env, name, body);
     }
-    return json({ error: "not found" }, 404);
+    if (env.ASSETS) {
+  return env.ASSETS.fetch(request);
+}
+return json({ error: "not found" }, 404);
   },
 
   // Cloudflare Cron Trigger (wrangler.toml: every minute, Mon–Fri).
