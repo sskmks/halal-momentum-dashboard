@@ -20,6 +20,18 @@
 //     so all five timeframes move second by second. A chart refetch
 //     every 5s re-seeds closed buckets from the server; the forming
 //     bucket always stays tick-driven.
+//   • FIX 4 (Dec 4): the ticks arrive through a REF (tickRef), not
+//     through props — App stops re-rendering the whole page on
+//     every ~1s liveTick while the sheet is open (that full-page
+//     repaint storm, landing ~1s after the tap, is what blacked the
+//     ENTIRE iPhone screen out and left it black: in React 19 an
+//     uncaught throw in an effect unmounts the whole root, and the
+//     page background is black). The chart reads the ref on its own
+//     1s interval instead. Canvas updates are throttled to at most
+//     every 2s (the DOM countdown / OHLCV / legend still tick every
+//     second), series.update() is never called before the first
+//     setData, and every candle list is sorted + deduped before
+//     setData so a bad seed can never throw.
 // Look: BLACK background (#000000, at the user's direction — not the
 // dashboard charcoal), green up / red down candles. Overlaid lines,
 // all recomputed on every data update:
@@ -56,10 +68,11 @@ import {
   bucketFor,
   emaSeries,
   mergeSeedCandles,
+  sortDedupeCandles,
   vwapSeries,
   type LiveCandle,
 } from "./indicators";
-import type { ChartTimeframe } from "./types";
+import type { ChartTimeframe, SheetTick } from "./types";
 
 const TIMEFRAMES: ChartTimeframe[] = ["10s", "15s", "30s", "1m", "5m"];
 const TF_SECONDS: Record<ChartTimeframe, number> = {
@@ -140,12 +153,14 @@ function emptyBuffers(): Record<ChartTimeframe, LiveCandle[]> {
 
 export function ChartPanel({
   ticker,
-  livePrice,
-  liveVolume,
+  tickRef,
 }: {
   ticker: string;
-  livePrice: number | null;
-  liveVolume: number | null;
+  // Latest live price/volume for this ticker, held in a ref App
+  // writes on every ~1s liveTick (FIX 4): a prop would re-render
+  // this panel on every tick, and App's own re-render is what the
+  // sheet-open gate is avoiding. The panel polls the ref itself.
+  tickRef: { current: SheetTick | null };
 }) {
   const [timeframe, setTimeframe] = useState<ChartTimeframe>("1m");
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -169,6 +184,22 @@ export function ChartPanel({
   });
   const timeframeRef = useRef<ChartTimeframe>("1m");
   timeframeRef.current = timeframe;
+  // FIX 4 guards (Dec 4) — the black screen is the whole page
+  // unmounting in React 19 after a chart throw, so the canvas
+  // must never be fed a bad update:
+  // - hasSeed: only true after the first successful setData. The
+  //   tick path must NEVER call series.update() before that —
+  //   updating an empty series (or one whose seed is still in
+  //   flight) is the throw that blanks the page ~1s after the tap.
+  // - lastPaintedTime: the newest candle time ever painted on the
+  //   canvas. update() with an earlier time throws — a tick whose
+  //   bucket is behind the painted time is skipped, never fed.
+  // - lastCanvasPaint: wall clock of the last canvas repaint.
+  //   Canvas repaints are throttled to at most every 2s; the DOM
+  //   (OHLCV row, legend, countdown) still ticks every second.
+  const hasSeedRef = useRef(false);
+  const lastCanvasPaintRef = useRef(0);
+  const lastPaintedTimeRef = useRef(0);
   const [legend, setLegend] = useState<Record<LineKey, number | null>>({
     ema5: null,
     ema9: null,
@@ -254,44 +285,68 @@ export function ChartPanel({
       chartRef.current = null;
       candleSeriesRef.current = null;
       lineSeriesRef.current = { ema5: null, ema9: null, ema20: null, vwap: null };
+      hasSeedRef.current = false;
+      lastPaintedTimeRef.current = 0;
+      lastCanvasPaintRef.current = 0;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Push a full candle set (plus all four indicator lines) into the chart.
+  // FIX 4 (Dec 4): the list is sorted + deduped first — setData
+  // THROWS on an out-of-order or duplicate time, and in React 19
+  // an uncaught throw in this effect unmounts the whole page (the
+  // iPhone black screen). The setData calls are also wrapped so a
+  // chart failure can never propagate out of the effect: the worst
+  // case is a stale chart, never a black page. hasSeed flips only
+  // after a successful paint with real bars, which is what unlocks
+  // the tick path's series.update() calls.
   const applyCandles = (list: LiveCandle[]) => {
     const candleSeries = candleSeriesRef.current;
     if (!candleSeries) return;
-    const bars: CandlestickData[] = list.map((c) => ({
+    const clean = sortDedupeCandles(list);
+    const bars: CandlestickData[] = clean.map((c) => ({
       time: c.time as UTCTimestamp,
       open: c.open,
       high: c.high,
       low: c.low,
       close: c.close,
     }));
-    candleSeries.setData(bars);
-    const closes = list.map((c) => c.close);
+    const closes = clean.map((c) => c.close);
     const values: Record<LineKey, (number | null)[]> = {
       ema5: emaSeries(closes, 5),
       ema9: emaSeries(closes, 9),
       ema20: emaSeries(closes, 20),
-      vwap: vwapSeries(list),
+      vwap: vwapSeries(clean),
     };
     const latest: Record<LineKey, number | null> = { ema5: null, ema9: null, ema20: null, vwap: null };
-    for (const line of LINES) {
-      const series = lineSeriesRef.current[line.key];
-      if (!series) continue;
-      const points: LineData[] = [];
-      values[line.key].forEach((v, i) => {
-        const c = list[i];
-        if (v != null && c) points.push({ time: c.time as UTCTimestamp, value: v });
-      });
-      series.setData(points);
-      latest[line.key] = values[line.key][values[line.key].length - 1] ?? null;
+    try {
+      candleSeries.setData(bars);
+      for (const line of LINES) {
+        const series = lineSeriesRef.current[line.key];
+        if (!series) continue;
+        const points: LineData[] = [];
+        values[line.key].forEach((v, i) => {
+          const c = clean[i];
+          if (v != null && c) points.push({ time: c.time as UTCTimestamp, value: v });
+        });
+        series.setData(points);
+        latest[line.key] = values[line.key][values[line.key].length - 1] ?? null;
+      }
+      if (bars.length > 0) {
+        hasSeedRef.current = true;
+        lastPaintedTimeRef.current = clean[clean.length - 1]?.time ?? 0;
+        lastCanvasPaintRef.current = Date.now();
+        chartRef.current?.timeScale().scrollToRealTime();
+      }
+    } catch (err) {
+      // A chart failure must never take the page down: log it and
+      // leave the last good paint on screen. The 5s refetch retries.
+      console.error("Chart paint failed", err);
     }
     setLegend(latest);
-    setCandleCount(list.length);
-    const lastCandle = list[list.length - 1];
+    setCandleCount(clean.length);
+    const lastCandle = clean[clean.length - 1];
     setOhlcv(
       lastCandle
         ? {
@@ -303,7 +358,6 @@ export function ChartPanel({
           }
         : null,
     );
-    if (bars.length > 0) chartRef.current?.timeScale().scrollToRealTime();
   };
 
   // Merge a fresh seed into the live buffer (5s refetch or timeframe
@@ -323,61 +377,108 @@ export function ChartPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeframe]);
 
+  // Reset the live buffers when the sheet opens a different
+  // ticker (the panel does not remount on a ticker change): the
+  // old ticker's candles must never merge into the new ticker's
+  // chart. Runs on mount too, where the buffers are already empty.
+  useEffect(() => {
+    buffersRef.current = emptyBuffers();
+    bucketStartVolumeRef.current = { "10s": null, "15s": null, "30s": null, "1m": null, "5m": null };
+    hasSeedRef.current = false;
+    lastPaintedTimeRef.current = 0;
+    lastCanvasPaintRef.current = 0;
+    setCandleCount(0);
+    setOhlcv(null);
+    setLegend({ ema5: null, ema9: null, ema20: null, vwap: null });
+  }, [ticker]);
+
   // Fold every live ~1s price tick into the forming candle of the
   // current timeframe (and recompute all four lines on it), so the
   // chart moves every second instead of only every 5s.
+  // FIX 4 (Dec 4): the tick comes from tickRef (App writes it on
+  // every liveTick) and this panel polls it on its OWN 1s interval
+  // — no props, so no App re-render reaches the chart, and the
+  // chart keeps moving while the background list stays frozen.
+  // The DOM (OHLCV row, legend) updates on every tick; the CANVAS
+  // repaints at most every 2s, and never before the first seed
+  // (series.update() on an unseeded series) and never for a time
+  // earlier than the last painted bar (update() throws on those,
+  // and a throw here unmounts the whole page in React 19).
   useEffect(() => {
-    if (livePrice == null || !Number.isFinite(livePrice)) return;
-    const tf = timeframeRef.current;
-    const sec = TF_SECONDS[tf];
-    const bucket = bucketFor(Math.floor(Date.now() / 1000), sec);
-    const buf = buffersRef.current[tf];
-    const last = buf[buf.length - 1];
-    if (!last || last.time !== bucket) {
-      // New bucket: remember the day volume at its start so the
-      // bucket's volume is the delta since then.
-      bucketStartVolumeRef.current[tf] = liveVolume;
-    }
-    const startVol = bucketStartVolumeRef.current[tf];
-    const bucketVolume =
-      liveVolume != null && startVol != null ? Math.max(0, liveVolume - startVol) : null;
-    const next = applyTickToCandles(buf, bucket, livePrice, bucketVolume);
-    buffersRef.current[tf] = next;
-    const candleSeries = candleSeriesRef.current;
-    if (!candleSeries) return;
-    const updated = next[next.length - 1];
-    if (!updated) return;
-    setOhlcv({
-      open: updated.open,
-      high: updated.high,
-      low: updated.low,
-      close: updated.close,
-      volume: updated.volume,
-    });
-    candleSeries.update({
-      time: updated.time as UTCTimestamp,
-      open: updated.open,
-      high: updated.high,
-      low: updated.low,
-      close: updated.close,
-    });
-    const closes = next.map((c) => c.close);
-    const values: Record<LineKey, (number | null)[]> = {
-      ema5: emaSeries(closes, 5),
-      ema9: emaSeries(closes, 9),
-      ema20: emaSeries(closes, 20),
-      vwap: vwapSeries(next),
+    const applyLiveTick = () => {
+      const tick = tickRef.current;
+      if (!tick || !Number.isFinite(tick.price)) return;
+      const livePrice = tick.price;
+      const liveVolume = tick.volume;
+      const tf = timeframeRef.current;
+      const sec = TF_SECONDS[tf];
+      const bucket = bucketFor(Math.floor(Date.now() / 1000), sec);
+      const buf = buffersRef.current[tf];
+      const last = buf[buf.length - 1];
+      if (!last || last.time !== bucket) {
+        // New bucket: remember the day volume at its start so the
+        // bucket's volume is the delta since then.
+        bucketStartVolumeRef.current[tf] = liveVolume;
+      }
+      const startVol = bucketStartVolumeRef.current[tf];
+      const bucketVolume =
+        liveVolume != null && startVol != null ? Math.max(0, liveVolume - startVol) : null;
+      const next = applyTickToCandles(buf, bucket, livePrice, bucketVolume);
+      buffersRef.current[tf] = next;
+      const updated = next[next.length - 1];
+      if (!updated) return;
+      // DOM first: cheap text updates, every tick, even pre-seed.
+      setOhlcv({
+        open: updated.open,
+        high: updated.high,
+        low: updated.low,
+        close: updated.close,
+        volume: updated.volume,
+      });
+      const closes = next.map((c) => c.close);
+      const values: Record<LineKey, (number | null)[]> = {
+        ema5: emaSeries(closes, 5),
+        ema9: emaSeries(closes, 9),
+        ema20: emaSeries(closes, 20),
+        vwap: vwapSeries(next),
+      };
+      const latest: Record<LineKey, number | null> = { ema5: null, ema9: null, ema20: null, vwap: null };
+      for (const line of LINES) {
+        latest[line.key] = values[line.key][values[line.key].length - 1] ?? null;
+      }
+      setLegend(latest);
+      setCandleCount(next.length);
+      // Canvas: gated, throttled, and never allowed to throw.
+      if (!hasSeedRef.current) return;
+      if (updated.time < lastPaintedTimeRef.current) return;
+      const now = Date.now();
+      if (now - lastCanvasPaintRef.current < 2000) return;
+      const candleSeries = candleSeriesRef.current;
+      if (!candleSeries) return;
+      try {
+        candleSeries.update({
+          time: updated.time as UTCTimestamp,
+          open: updated.open,
+          high: updated.high,
+          low: updated.low,
+          close: updated.close,
+        });
+        for (const line of LINES) {
+          const series = lineSeriesRef.current[line.key];
+          const v = latest[line.key];
+          if (series && v != null) series.update({ time: updated.time as UTCTimestamp, value: v });
+        }
+        lastPaintedTimeRef.current = updated.time;
+        lastCanvasPaintRef.current = now;
+      } catch (err) {
+        console.error("Chart tick update failed", err);
+      }
     };
-    const latest: Record<LineKey, number | null> = { ema5: null, ema9: null, ema20: null, vwap: null };
-    for (const line of LINES) {
-      const series = lineSeriesRef.current[line.key];
-      const v = values[line.key][values[line.key].length - 1] ?? null;
-      latest[line.key] = v;
-      if (series && v != null) series.update({ time: updated.time as UTCTimestamp, value: v });
-    }
-    setLegend(latest);
-    setCandleCount(next.length);
-  }, [livePrice, liveVolume]);
+    const id = window.setInterval(applyLiveTick, 1000);
+    applyLiveTick();
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const hasData = candleCount > 0;
 
