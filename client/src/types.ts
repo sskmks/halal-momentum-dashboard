@@ -49,6 +49,10 @@ export interface BusinessOverride {
 
 export interface DashboardResponse {
   asOf: string | null;
+  // When the last FULL scan stored (scanMeta.asOf). Distinct from
+  // asOf (the live tick's time): the client watches scanAsOf to know
+  // a background Refresh actually landed.
+  scanAsOf: string | null;
   sourceLabel: string;
   totalInRange: number;
   gainersCount: number;
@@ -111,8 +115,13 @@ export interface TickerDetail {
 export interface RefreshResponse {
   ok: boolean;
   skipped: boolean;
+  // Manual refreshes are non-blocking: `started` means a background
+  // scan is running; `asOf` is the stored scan's time at tap time,
+  // the baseline for watching it land (see scanAsOf above).
+  started: boolean;
   totalInRange: number;
   stored: number;
+  asOf: string | null;
 }
 
 export type ChartTimeframe = "10s" | "15s" | "30s" | "1m" | "5m";
