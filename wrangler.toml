@@ -11,7 +11,7 @@ compatibility_flags = ["nodejs_compat"]
 [[d1_databases]]
 binding = "DB"
 database_name = "halal-dashboard"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "8f1da910-9be2-4daf-9036-f5b71d351f18"
 
 # ---- Scheduled background scans: Cloudflare Cron Triggers ----
 # Cloudflare cron is UTC and cannot do DST. The schedule below fires
