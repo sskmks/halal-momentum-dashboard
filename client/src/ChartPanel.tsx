@@ -1,0 +1,334 @@
+// Live candlestick chart for the detail sheet (user, Dec 4): shown
+// when a ticker is tapped, with timeframe buttons [10s] [15s] [30s]
+// [1m] [5m], default 1m. Data is FREE, no key, no paid service.
+//
+// HOW THE CANDLES ARE BUILT (verified live Dec 4): Webull's intraday
+// chart endpoint returns ONLY the latest forming candle per request —
+// no history, whatever the params (only the daily type returns
+// history). So:
+//   • 1m / 5m are seeded with today's full 1m history from Yahoo
+//     Finance's free public chart API (5m aggregated from it), then
+//     keep growing live.
+//   • 10s / 15s / 30s are seeded with Webull's latest forming candle
+//     and then built live.
+//   • While the sheet is open, every ~1s live price tick (and the
+//     day-volume delta for the bucket) folds into the forming candle,
+//     so all five timeframes move second by second. A chart refetch
+//     every 5s re-seeds closed buckets from the server; the forming
+//     bucket always stays tick-driven.
+// Look: BLACK background (#000000, at the user's direction — not the
+// dashboard charcoal), green up / red down candles. Overlaid lines,
+// all recomputed on every data update:
+//   EMA 5  — green  (#12d69a, the dashboard gain color)
+//   EMA 9  — orange (#f7a832)
+//   EMA 20 — red    (#ff6363, the dashboard loss color)
+//   VWAP   — white  (#ffffff)
+// EMAs are seeded with the SMA of their first N closes (standard
+// formula — see indicators.ts). VWAP accumulates from the first
+// candle of the fetched session (intraday only). An EMA with fewer
+// than N candles simply doesn't draw — never a crash. A small
+// legend over the chart shows each line's color and live value.
+
+import { useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import {
+  CandlestickSeries,
+  ColorType,
+  LineSeries,
+  createChart,
+  type CandlestickData,
+  type IChartApi,
+  type ISeriesApi,
+  type LineData,
+  type UTCTimestamp,
+} from "lightweight-charts";
+import { api } from "./api";
+import {
+  applyTickToCandles,
+  bucketFor,
+  emaSeries,
+  mergeSeedCandles,
+  vwapSeries,
+  type LiveCandle,
+} from "./indicators";
+import type { ChartTimeframe } from "./types";
+
+const TIMEFRAMES: ChartTimeframe[] = ["10s", "15s", "30s", "1m", "5m"];
+const TF_SECONDS: Record<ChartTimeframe, number> = {
+  "10s": 10,
+  "15s": 15,
+  "30s": 30,
+  "1m": 60,
+  "5m": 300,
+};
+const CHART_HEIGHT = 260;
+
+const LINES = [
+  { key: "ema5", label: "EMA5", color: "#12d69a", period: 5 },
+  { key: "ema9", label: "EMA9", color: "#f7a832", period: 9 },
+  { key: "ema20", label: "EMA20", color: "#ff6363", period: 20 },
+  { key: "vwap", label: "VWAP", color: "#ffffff", period: 0 },
+] as const;
+
+type LineKey = (typeof LINES)[number]["key"];
+
+function fmtLine(v: number | null): string {
+  if (v == null || !Number.isFinite(v)) return "—";
+  return v >= 100 ? v.toFixed(2) : v >= 10 ? v.toFixed(3) : v.toFixed(4);
+}
+
+function emptyBuffers(): Record<ChartTimeframe, LiveCandle[]> {
+  return { "10s": [], "15s": [], "30s": [], "1m": [], "5m": [] };
+}
+
+export function ChartPanel({
+  ticker,
+  livePrice,
+  liveVolume,
+}: {
+  ticker: string;
+  livePrice: number | null;
+  liveVolume: number | null;
+}) {
+  const [timeframe, setTimeframe] = useState<ChartTimeframe>("1m");
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const lineSeriesRef = useRef<Record<LineKey, ISeriesApi<"Line"> | null>>({
+    ema5: null,
+    ema9: null,
+    ema20: null,
+    vwap: null,
+  });
+  // One live candle buffer per timeframe, kept while the sheet is open.
+  const buffersRef = useRef<Record<ChartTimeframe, LiveCandle[]>>(emptyBuffers());
+  // Day-cumulative volume at the start of each timeframe's forming bucket.
+  const bucketStartVolumeRef = useRef<Record<ChartTimeframe, number | null>>({
+    "10s": null,
+    "15s": null,
+    "30s": null,
+    "1m": null,
+    "5m": null,
+  });
+  const timeframeRef = useRef<ChartTimeframe>("1m");
+  timeframeRef.current = timeframe;
+  const [legend, setLegend] = useState<Record<LineKey, number | null>>({
+    ema5: null,
+    ema9: null,
+    ema20: null,
+    vwap: null,
+  });
+  const [candleCount, setCandleCount] = useState(0);
+
+  const chartQuery = useQuery({
+    queryKey: ["chart", ticker, timeframe],
+    queryFn: () => api.getChart({ ticker, timeframe }),
+    // Live: a fresh seed every 5s while the sheet is open. The
+    // Worker caches each (ticker, timeframe) for ~5–10s, so this
+    // never hammers Yahoo or Webull.
+    refetchInterval: 5_000,
+  });
+
+  // Create the chart once (black background, dashboard gain/loss candles).
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const chart = createChart(container, {
+      width: container.clientWidth,
+      height: CHART_HEIGHT,
+      layout: { background: { type: ColorType.Solid, color: "#000000" }, textColor: "#93a1af" },
+      grid: { vertLines: { color: "rgba(255,255,255,0.06)" }, horzLines: { color: "rgba(255,255,255,0.06)" } },
+      crosshair: { vertLine: { color: "#647383" }, horzLine: { color: "#647383" } },
+      rightPriceScale: { borderColor: "#232d38" },
+      timeScale: { borderColor: "#232d38", timeVisible: true, secondsVisible: true },
+    });
+    const candleSeries = chart.addSeries(CandlestickSeries, {
+      upColor: "#12d69a",
+      downColor: "#ff6363",
+      wickUpColor: "#12d69a",
+      wickDownColor: "#ff6363",
+      borderVisible: false,
+    });
+    chartRef.current = chart;
+    candleSeriesRef.current = candleSeries;
+    for (const line of LINES) {
+      lineSeriesRef.current[line.key] = chart.addSeries(LineSeries, {
+        color: line.color,
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      });
+    }
+    const ro = new ResizeObserver(() => {
+      chart.applyOptions({ width: container.clientWidth });
+    });
+    ro.observe(container);
+    return () => {
+      ro.disconnect();
+      chart.remove();
+      chartRef.current = null;
+      candleSeriesRef.current = null;
+      lineSeriesRef.current = { ema5: null, ema9: null, ema20: null, vwap: null };
+    };
+  }, []);
+
+  // Push a full candle set (plus all four indicator lines) into the chart.
+  const applyCandles = (list: LiveCandle[]) => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+    const bars: CandlestickData[] = list.map((c) => ({
+      time: c.time as UTCTimestamp,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+    }));
+    candleSeries.setData(bars);
+    const closes = list.map((c) => c.close);
+    const values: Record<LineKey, (number | null)[]> = {
+      ema5: emaSeries(closes, 5),
+      ema9: emaSeries(closes, 9),
+      ema20: emaSeries(closes, 20),
+      vwap: vwapSeries(list),
+    };
+    const latest: Record<LineKey, number | null> = { ema5: null, ema9: null, ema20: null, vwap: null };
+    for (const line of LINES) {
+      const series = lineSeriesRef.current[line.key];
+      if (!series) continue;
+      const points: LineData[] = [];
+      values[line.key].forEach((v, i) => {
+        const c = list[i];
+        if (v != null && c) points.push({ time: c.time as UTCTimestamp, value: v });
+      });
+      series.setData(points);
+      latest[line.key] = values[line.key][values[line.key].length - 1] ?? null;
+    }
+    setLegend(latest);
+    setCandleCount(list.length);
+    if (bars.length > 0) chartRef.current?.timeScale().scrollToRealTime();
+  };
+
+  // Merge a fresh seed into the live buffer (5s refetch or timeframe
+  // switch), then repaint the whole chart from the merged buffer.
+  useEffect(() => {
+    if (!chartQuery.data) return;
+    const tf = chartQuery.data.timeframe;
+    const merged = mergeSeedCandles(buffersRef.current[tf], chartQuery.data.candles);
+    buffersRef.current[tf] = merged;
+    if (tf === timeframeRef.current) applyCandles(merged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chartQuery.data]);
+
+  // Repaint when switching timeframes (the buffer for it is kept).
+  useEffect(() => {
+    applyCandles(buffersRef.current[timeframe]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeframe]);
+
+  // Fold every live ~1s price tick into the forming candle of the
+  // current timeframe (and recompute all four lines on it), so the
+  // chart moves every second instead of only every 5s.
+  useEffect(() => {
+    if (livePrice == null || !Number.isFinite(livePrice)) return;
+    const tf = timeframeRef.current;
+    const sec = TF_SECONDS[tf];
+    const bucket = bucketFor(Math.floor(Date.now() / 1000), sec);
+    const buf = buffersRef.current[tf];
+    const last = buf[buf.length - 1];
+    if (!last || last.time !== bucket) {
+      // New bucket: remember the day volume at its start so the
+      // bucket's volume is the delta since then.
+      bucketStartVolumeRef.current[tf] = liveVolume;
+    }
+    const startVol = bucketStartVolumeRef.current[tf];
+    const bucketVolume =
+      liveVolume != null && startVol != null ? Math.max(0, liveVolume - startVol) : null;
+    const next = applyTickToCandles(buf, bucket, livePrice, bucketVolume);
+    buffersRef.current[tf] = next;
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+    const updated = next[next.length - 1];
+    if (!updated) return;
+    candleSeries.update({
+      time: updated.time as UTCTimestamp,
+      open: updated.open,
+      high: updated.high,
+      low: updated.low,
+      close: updated.close,
+    });
+    const closes = next.map((c) => c.close);
+    const values: Record<LineKey, (number | null)[]> = {
+      ema5: emaSeries(closes, 5),
+      ema9: emaSeries(closes, 9),
+      ema20: emaSeries(closes, 20),
+      vwap: vwapSeries(next),
+    };
+    const latest: Record<LineKey, number | null> = { ema5: null, ema9: null, ema20: null, vwap: null };
+    for (const line of LINES) {
+      const series = lineSeriesRef.current[line.key];
+      const v = values[line.key][values[line.key].length - 1] ?? null;
+      latest[line.key] = v;
+      if (series && v != null) series.update({ time: updated.time as UTCTimestamp, value: v });
+    }
+    setLegend(latest);
+    setCandleCount(next.length);
+  }, [livePrice, liveVolume]);
+
+  const hasData = candleCount > 0;
+
+  return (
+    <section aria-label={`${ticker} chart`} className="mt-5">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Chart timeframe">
+          {TIMEFRAMES.map((tf) => (
+            <button
+              key={tf}
+              type="button"
+              onClick={() => setTimeframe(tf)}
+              aria-pressed={timeframe === tf}
+              className="rounded-full border px-2.5 py-1 text-xs font-bold"
+              style={
+                timeframe === tf
+                  ? { background: "var(--accent)", borderColor: "var(--accent)", color: "var(--accent-text)" }
+                  : { borderColor: "var(--accent)", color: "var(--accent)", background: "transparent", opacity: 0.85 }
+              }
+            >
+              {tf}
+            </button>
+          ))}
+        </div>
+        <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--dim)]">
+          <span
+            className="inline-block h-2 w-2 rounded-full"
+            style={{ background: chartQuery.isFetching ? "#f7b955" : "#12d69a" }}
+            aria-hidden
+          />
+          {chartQuery.isFetching ? "Updating" : "Live"}
+        </span>
+      </div>
+      <div className="relative overflow-hidden rounded-2xl ring-1 ring-inset ring-white/10" style={{ background: "#000000" }}>
+        <div ref={containerRef} style={{ height: CHART_HEIGHT, width: "100%", background: "#000000" }} />
+        {hasData && (
+          <div className="pointer-events-none absolute left-2 top-2 flex flex-wrap gap-x-3 gap-y-0.5 rounded-lg bg-black/60 px-2 py-1 text-[11px] font-semibold">
+            {LINES.map((line) => (
+              <span key={line.key} className="flex items-center gap-1">
+                <span className="inline-block h-[3px] w-3 rounded-full" style={{ background: line.color }} aria-hidden />
+                <span style={{ color: line.color }}>{line.label}</span>
+                <span className="num text-white">{fmtLine(legend[line.key])}</span>
+              </span>
+            ))}
+          </div>
+        )}
+        {!hasData && !chartQuery.isPending && (
+          <p className="absolute inset-0 flex items-center justify-center text-sm text-[var(--dim)]">
+            {chartQuery.isError ? "Chart unavailable right now." : "No chart data yet."}
+          </p>
+        )}
+        {chartQuery.isPending && (
+          <p className="absolute inset-0 flex items-center justify-center text-sm text-[var(--dim)]">Loading chart…</p>
+        )}
+      </div>
+    </section>
+  );
+}
