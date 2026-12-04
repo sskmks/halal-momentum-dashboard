@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Component, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDownRight,
@@ -23,9 +23,49 @@ import {
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
 import { ChartPanel } from "./ChartPanel";
+import type { SheetTick } from "./types";
 
 type Dash = ApiResponse<typeof api, "getDashboard">;
 type Row = Dash["marketGainers"][number];
+
+// Find one ticker's row in a fresh dashboard snapshot, searching
+// the same six lists selectedRow is built from. Used by the ~1s
+// liveTick while a detail sheet is open (FIX 4): the tick loop
+// pulls the open ticker's latest price/volume out of the fresh
+// snapshot and writes it to the sheet tick ref, without pushing
+// the snapshot into the cache (which would re-render the page).
+function findRowInDashboard(d: Dash, ticker: string): Row | undefined {
+  return [...d.marketGainers, ...d.pillarMovers, ...d.haramFiltered, ...d.list2Gainers, ...d.list2PillarMovers, ...d.list2Filtered].find(
+    (r) => r.ticker === ticker,
+  );
+}
+
+// Error boundary (Dec 4, FIX 4): the app runs React 19, where an
+// uncaught throw in an effect unmounts the WHOLE root — the page
+// goes black and stays black, which is exactly the iPhone symptom
+// (whole screen black ~1s after tapping a ticker, when the first
+// chart update lands). A boundary around the detail sheet and
+// around the chart means a chart/seed failure shows a small
+// fallback instead of ever taking the page down again. Class
+// components are the only way to write one.
+class ErrorBoundary extends Component<
+  { fallback: ReactNode; children: ReactNode },
+  { failed: boolean }
+> {
+  constructor(props: { fallback: ReactNode; children: ReactNode }) {
+    super(props);
+    this.state = { failed: false };
+  }
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(err: unknown) {
+    console.error("Detail sheet failed", err);
+  }
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
+}
 
 function fmtPrice(n: number): string {
   return `$${n.toFixed(2)}`;
@@ -548,6 +588,7 @@ function DetailSheet({
   onClose,
   onSetBusiness,
   mode = "list1",
+  tickRef,
 }: {
   ticker: string;
   row: Row | undefined;
@@ -555,6 +596,10 @@ function DetailSheet({
   onClose: () => void;
   onSetBusiness: (t: string, s: "clean" | "haram" | "auto") => void;
   mode?: "list1" | "list2";
+  // Latest live tick for this ticker, written by App's liveTick
+  // (FIX 4): the chart polls it itself instead of getting a price
+  // prop that would re-render the sheet on every tick.
+  tickRef: { current: SheetTick | null };
 }) {
   const detail = useQuery({
     queryKey: ["ticker-detail", ticker],
@@ -733,10 +778,15 @@ function DetailSheet({
         {/* Live candlestick chart (user, Dec 4): 10s / 15s / 30s / 1m /
             5m, default 1m, black background with EMA 5 / 9 / 20 and
             VWAP overlays. Sits below the price header and stats, above
-            the trade buttons. livePrice is the ~1s liveTick price from
-            the row (falling back to the 15s detail quote) so the
-            forming candle moves between the chart's 5s refetches. */}
-        <ChartPanel ticker={ticker} livePrice={row?.price ?? d?.price ?? null} liveVolume={row?.volume ?? null} />
+            the trade buttons. The chart reads the ~1s liveTick price
+            from tickRef (App writes it; the panel polls it) so the
+            forming candle moves between the chart's 5s refetches
+            without re-rendering the sheet. Wrapped in an error
+            boundary (FIX 4): a chart failure shows a fallback here
+            instead of ever blanking the whole page. */}
+        <ErrorBoundary fallback={<p className="mt-5 text-sm text-[var(--dim)]">Chart unavailable right now.</p>}>
+          <ChartPanel ticker={ticker} tickRef={tickRef} />
+        </ErrorBoundary>
 
         {/* Business-only verdict panel */}
         {status === "clean" && (
@@ -1095,6 +1145,23 @@ function DetailSheet({
 export function App() {
   const queryClient = useQueryClient();
   const [selected, setSelected] = useState<string | null>(null);
+  // FIX 4 (Dec 4) — sheet-open gates. While a detail sheet is open
+  // the ~1s liveTick must NOT push the fresh dashboard into the
+  // React Query cache: that re-renders the whole page (200 rows,
+  // hero, stats AND the sheet + chart) every second, and ~1s after
+  // the tap that repaint storm is what blacked the entire iPhone
+  // screen out and left it black. Instead:
+  // - selectedRef mirrors `selected` for the tick loop / clock.
+  // - pendingDashboardRef holds the latest fresh snapshot while
+  //   the sheet is open; it is flushed into the cache the moment
+  //   the sheet closes, so the list jumps straight to the newest data.
+  // - sheetTickRef holds the open ticker's latest price/volume;
+  //   the chart reads it on its own interval (see ChartPanel), so
+  //   ticks keep flowing to the chart without re-rendering App.
+  const selectedRef = useRef<string | null>(null);
+  selectedRef.current = selected;
+  const pendingDashboardRef = useRef<Dash | null>(null);
+  const sheetTickRef = useRef<SheetTick | null>(null);
   const [showFiltered, setShowFiltered] = useState(false);
   const [filter, setFilter] = useState("");
   // Which list is on screen, side by side in one switch. List 1 =
@@ -1296,7 +1363,18 @@ export function App() {
         try {
           const fresh = await api.liveTick({});
           if (!cancelled) {
-            queryClient.setQueryData(["dashboard"], fresh);
+            const openTicker = selectedRef.current;
+            if (openTicker) {
+              // Sheet open (FIX 4): do NOT push the snapshot into
+              // the cache — that re-renders the whole page every
+              // second behind the sheet. Stash it for the flush on
+              // close, and feed only this ticker's tick to the chart.
+              pendingDashboardRef.current = fresh;
+              const row = findRowInDashboard(fresh, openTicker);
+              if (row) sheetTickRef.current = { price: row.price, volume: row.volume, at: Date.now() };
+            } else {
+              queryClient.setQueryData(["dashboard"], fresh);
+            }
             liveSession = fresh.live;
           }
         } catch {
@@ -1316,10 +1394,17 @@ export function App() {
   }, [queryClient]);
 
   // One-second clock driving the header's live date/time display
-  // and the LIVE "updated Xs ago" counter.
+  // and the LIVE "updated Xs ago" counter. FIX 4 (Dec 4): frozen
+  // while a detail sheet is open — the header is hidden behind the
+  // sheet anyway, and this interval is the second ~1s full-page
+  // re-render (on top of liveTick) in the repaint storm that
+  // blacked the screen out. It resumes the moment the sheet closes.
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    const t = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    const t = window.setInterval(() => {
+      if (selectedRef.current) return;
+      setNowMs(Date.now());
+    }, 1_000);
     return () => window.clearInterval(t);
   }, []);
   const star = useMutation({
@@ -1358,6 +1443,27 @@ export function App() {
   const selectedRow = data
     ? [...data.marketGainers, ...data.pillarMovers, ...data.haramFiltered, ...data.list2Gainers, ...data.list2PillarMovers, ...data.list2Filtered].find((r) => r.ticker === selected)
     : undefined;
+  // FIX 4 (Dec 4) — sheet open/close bookkeeping for the liveTick
+  // gate above. On open, seed the chart's tick ref with the row's
+  // price at tap time so the chart has a tick before the next
+  // liveTick lands (~1s). On close, flush the latest stashed
+  // snapshot into the cache so the list jumps straight to the
+  // newest data, and clear the tick ref. The dashboard then
+  // resumes its normal ~1s live updates immediately.
+  useEffect(() => {
+    if (selected) {
+      if (selectedRow) {
+        sheetTickRef.current = { price: selectedRow.price, volume: selectedRow.volume, at: Date.now() };
+      }
+    } else {
+      if (pendingDashboardRef.current) {
+        queryClient.setQueryData(["dashboard"], pendingDashboardRef.current);
+        pendingDashboardRef.current = null;
+      }
+      sheetTickRef.current = null;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected]);
   // The hero is the #1 gainer of the list's main view; a 5 Pillars
   // inside view leads with its rules header instead of a hero.
   const hero = inPillars ? undefined : mainList[0];
@@ -1385,7 +1491,7 @@ export function App() {
             <div className="min-w-0">
               <h1 className="flex items-center gap-2 text-[26px] font-extrabold leading-tight tracking-tight">
                 <TrendingUp size={24} strokeWidth={2.75} style={{ color: "var(--accent)" }} aria-hidden />
-                Webull Top Gainers
+                MTS
               </h1>
               <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-[var(--dim)]">
                 <span className="badge-3d rounded-md bg-[var(--surface2)] px-1.5 py-0.5 font-bold text-[var(--text)] ring-1 ring-inset ring-white/5">
@@ -2053,14 +2159,32 @@ export function App() {
       </main>
 
       {selected && (
-        <DetailSheet
-          ticker={selected}
-          row={selectedRow}
-          gainThreshold={data?.gainThreshold ?? 10}
-          onClose={() => setSelected(null)}
-          onSetBusiness={(t, s) => setBusiness.mutate({ ticker: t, status: s })}
-          mode={badgeMode}
-        />
+        <ErrorBoundary
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70" role="dialog" aria-modal="true">
+              <div className="sheet-3d w-full max-w-lg rounded-t-[26px] p-5 pb-8">
+                <p className="text-sm text-[var(--dim)]">Something went wrong opening this stock.</p>
+                <button
+                  type="button"
+                  onClick={() => setSelected(null)}
+                  className="btn-3d mt-4 inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-sm font-bold"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          }
+        >
+          <DetailSheet
+            ticker={selected}
+            row={selectedRow}
+            gainThreshold={data?.gainThreshold ?? 10}
+            onClose={() => setSelected(null)}
+            onSetBusiness={(t, s) => setBusiness.mutate({ ticker: t, status: s })}
+            mode={badgeMode}
+            tickRef={sheetTickRef}
+          />
+        </ErrorBoundary>
       )}
     </div>
   );
