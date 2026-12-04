@@ -53,11 +53,22 @@ import * as schema from "./schema";
 // optional: how many List-2 source checks one full scan may do
 // (default 30, the original value). Lower it (e.g. 10) if a scheduled
 // scan ever hits Cloudflare's per-request time limit.
+//
+// WEBULL_* (all optional, all set as Worker secrets — never in code):
+// the official Webull OpenAPI credentials for the trade panel
+// (worker/src/webull.ts). WEBULL_ENV is "sandbox" (paper, default) or
+// "production". WEBULL_ACCOUNT_ID pins one account when several are
+// listed; WEBULL_ACCESS_TOKEN pre-provisions a 2FA token (optional).
 export interface Env {
   DB: D1Database;
   ASSETS?: Fetcher;
   HALAL_MAX_PER_SCAN?: string;
   API_TOKEN?: string;
+  WEBULL_APP_KEY?: string;
+  WEBULL_APP_SECRET?: string;
+  WEBULL_ENV?: string;
+  WEBULL_ACCOUNT_ID?: string;
+  WEBULL_ACCESS_TOKEN?: string;
 }
 
 export type Db = DrizzleD1Database<typeof schema>;
