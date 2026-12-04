@@ -20,7 +20,7 @@
 // set, the API is open — fine for a personal deployment behind an
 // unlisted URL, but set the token if you share the link.
 //
-// Cron: wrangler.toml fires every minute, Mon–Fri. The handler itself
+// Cron: wrangler.toml fires every 5 minutes, Mon–Fri. The handler itself
 // gates on the ET window (4:00 AM–8:00 PM ET, weekdays) via
 // inRefreshWindow() in server.ts, so out-of-window ticks are cheap
 // no-ops. Cloudflare cron is UTC — see README for the UTC conversion
@@ -106,12 +106,12 @@ export default {
       return runAction(env, name, body);
     }
     if (env.ASSETS) {
-  return env.ASSETS.fetch(request);
-}
-return json({ error: "not found" }, 404);
+      return env.ASSETS.fetch(request);
+    }
+    return json({ error: "not found" }, 404);
   },
 
-  // Cloudflare Cron Trigger (wrangler.toml: every minute, Mon–Fri).
+  // Cloudflare Cron Trigger (wrangler.toml: every 5 minutes, Mon–Fri).
   // Same job the Muse `halal-dashboard-intraday` / `premarket` crons
   // did: a full scan, gated on the ET window inside refreshScan.
   async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
