@@ -15,7 +15,7 @@ database_id = "8f1da910-9be2-4daf-9036-f5b71d351f18"
 
 # ---- Scheduled background scans: Cloudflare Cron Triggers ----
 # Cloudflare cron is UTC and cannot do DST. The schedule below fires
-# every minute, Mon–Fri, across the whole UTC window that covers
+# every 5 minutes, Mon–Fri, across the whole UTC window that covers
 # 4:00 AM–8:00 PM Eastern in BOTH EST (UTC-5) and EDT (UTC-4):
 #   4:00 AM ET = 09:00 UTC (EST) / 08:00 UTC (EDT)
 #   8:00 PM ET = 01:00 UTC next day (EST) / 00:00 UTC next day (EDT)
@@ -24,17 +24,25 @@ database_id = "8f1da910-9be2-4daf-9036-f5b71d351f18"
 # authority: refreshScan no-ops outside 4:00 AM–8:00 PM ET on
 # weekdays (inRefreshWindow() in worker/src/server.ts), so stray
 # fires cost nothing and never overwrite the snapshot.
-# NOTE: "* * * * *" (every minute) counts as one cron trigger; the
-# free tier includes Cron Triggers. If you prefer fewer invocations,
-# change the schedule to "*/5 * * * *" (every 5 minutes) — the
-# dashboard's liveTick still refreshes every ~1s while it is open.
+# NOTE (Dec 4): the schedule used to be every minute, and the live
+# tick ALSO rewrote the whole snapshot in D1 every second — together
+# they burned through D1's free daily row-write limit and froze the
+# feed. Since Dec 4 the live tick never writes to D1 (it rebuilds
+# the dashboard in memory from the fresh Webull ranking), and the
+# full scan is the ONLY writer — every 5 minutes, ~200 rows × 12/hr
+# × ~16h ≈ 38k writes/day, inside the free limit. The dashboard's
+# liveTick still refreshes every ~1s while it is open.
 [triggers]
-crons = ["* 8-23 * * MON-FRI", "* 0-1 * * SAT"]
+crons = ["*/5 8-23 * * MON-FRI", "*/5 0-1 * * SAT"]
 # Two entries only: together they cover 08:00 UTC Monday through
 # 01:59 UTC Saturday — i.e. 4:00 AM ET Monday to 8:00 PM ET Friday
 # in both EST (UTC-5) and EDT (UTC-4). The ET gate in code still
 # enforces the exact window, so stray fires are cheap no-ops.
+
+# ---- Static assets: the Worker itself serves the built frontend ----
+# (client/dist) so the dashboard and the API share one URL — no
+# separate Pages project needed. The Worker entrypoint serves ASSETS
+# for any non-/api path (see worker/src/index.ts).
 [assets]
 directory = "client/dist"
 binding = "ASSETS"
-# redeploy
