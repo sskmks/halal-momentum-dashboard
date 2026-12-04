@@ -954,13 +954,18 @@ function DetailSheet({
               account and buys and sells. When no per-stock page is
               known, it falls back to Webull's US stocks page —
               https://www.webull.com/quote/us/stocks — the direct
-              link the user asked for (not the Webull homepage). */}
+              link the user asked for (not the Webull homepage).
+              All three trade buttons use target="webull" (a NAMED
+              tab, Dec 4): the first tap opens one Webull tab and
+              later taps reuse that same already-logged-in tab
+              instead of opening a fresh tab that asks to log in
+              again. Do not change it back to _blank. */}
           <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">
             Webull — trade this stock
           </p>
           <a
             href={webullWebUrl ?? WEBULL_STOCKS_URL}
-            target="_blank"
+            target="webull"
             rel="noreferrer"
             aria-label="Webull"
             className="btn-3d flex min-h-[52px] items-center justify-center gap-1.5 rounded-2xl px-4 text-base font-bold"
@@ -984,7 +989,7 @@ function DetailSheet({
               web link only — no app-scheme link. */}
           <a
             href={webullWebUrl ?? WEBULL_DESKTOP_STOCKS_URL}
-            target="_blank"
+            target="webull"
             rel="noreferrer"
             aria-label="Webull Desktop"
             className="flex min-h-[52px] items-center justify-center gap-1.5 rounded-2xl bg-[var(--surface2)] px-4 text-base font-bold shadow-md ring-1 ring-inset ring-white/10"
@@ -1013,7 +1018,7 @@ function DetailSheet({
               or Chrome link is used. */}
           <a
             href={webullWebUrl ?? WEBULL_STOCKS_URL}
-            target="_blank"
+            target="webull"
             rel="noreferrer"
             aria-label="Open in Webull App"
             className="flex min-h-[52px] items-center justify-center gap-1.5 rounded-2xl bg-[var(--surface2)] px-4 text-base font-bold shadow-md ring-1 ring-inset ring-white/10"
