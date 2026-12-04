@@ -34,3 +34,7 @@ crons = ["* 8-23 * * MON-FRI", "* 0-1 * * SAT"]
 # 01:59 UTC Saturday — i.e. 4:00 AM ET Monday to 8:00 PM ET Friday
 # in both EST (UTC-5) and EDT (UTC-4). The ET gate in code still
 # enforces the exact window, so stray fires are cheap no-ops.
+https://github.com/sskmks/halal-momentum-dashboard/edit/main/wrangler.toml
+[assets]
+directory = "client/dist"
+binding = "ASSETS"
