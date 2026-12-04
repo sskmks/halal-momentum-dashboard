@@ -2,7 +2,7 @@ name: Extract dashboard source
 on:
   push:
     paths:
-      - 'My app 2(1).zip'
+      - 'My%20app%202(1).zip'
       - '.github/workflows/extract-project.yml'
   workflow_dispatch:
 permissions:
@@ -18,10 +18,10 @@ jobs:
         run: |
           python - <<'PY'
           import zipfile
-          with zipfile.ZipFile('My app 2(1).zip') as z:
+          with zipfile.ZipFile('My%20app%202(1).zip') as z:
               z.extractall('.')
           PY
-          rm -f 'My app 2(1).zip'
+          rm -f 'My%20app%202(1).zip'
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
