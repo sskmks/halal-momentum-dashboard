@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
+import { ChartPanel } from "./ChartPanel";
 
 type Dash = ApiResponse<typeof api, "getDashboard">;
 type Row = Dash["marketGainers"][number];
@@ -217,6 +218,12 @@ function RankMark({ rank }: { rank: number }) {
   return <span className="num w-[26px] shrink-0 text-center text-[13px] font-semibold text-[var(--dim2)]">{rank}</span>;
 }
 
+/* COMPACT PASS, Dec 4 (user: make the dashboard a bit more
+   compact): rows and buttons tightened ~15-20% — row padding
+   14px -> 12px, ticker/price 17px -> 15px, name 13px -> 12px,
+   %-pill 14px -> 13px, trade buttons 52px -> 44px (the iPhone
+   tap-target floor — never below 44px), switches a notch smaller.
+   Layout, 3D look, medals and hero unchanged. */
 function StockRow({
   row,
   rank,
@@ -240,7 +247,7 @@ function StockRow({
         type="button"
         aria-label={`Open ${row.ticker} details`}
         onClick={() => onOpen(row.ticker)}
-        className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3.5 text-left active:bg-[var(--surface2)]"
+        className="flex min-w-0 flex-1 items-center gap-2.5 px-3.5 py-3 text-left active:bg-[var(--surface2)]"
       >
         <span className="flex w-7 shrink-0 justify-center">
           <RankMark rank={rank} />
@@ -248,7 +255,7 @@ function StockRow({
         <TickerTile ticker={row.ticker} status={row.businessStatus} />
         <span className="min-w-0 flex-1 overflow-hidden">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="num text-[17px] font-bold tracking-tight">{row.ticker}</span>
+            <span className="num text-[15px] font-bold tracking-tight">{row.ticker}</span>
             <BusinessBadge row={row} compact mode={mode} />
             {mode === "list1" && row.inHalalList && (
               <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-[var(--dim)]" title="Also on your older MX (AAOIFI) list">
@@ -256,16 +263,16 @@ function StockRow({
               </span>
             )}
           </span>
-          <span className="mt-0.5 block truncate text-[13px] text-[var(--dim)]">{row.name}</span>
+          <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">{row.name}</span>
           <span className="block truncate text-[11px] text-[var(--dim2)]">
             {mode === "list2" ? row.list2Reason : row.businessReason}
           </span>
-          <span className="num mt-0.5 block text-[11px] tracking-tight text-[var(--dim2)]">
+          <span className="num mt-0.5 block text-[10px] tracking-tight text-[var(--dim2)]">
             Vol {fmtVol(row.volume)} · Cap {fmtCap(row.marketCap)}
           </span>
         </span>
         <span className="flex w-[112px] shrink-0 flex-col items-end gap-1.5">
-          <span className="num text-[17px] font-bold leading-none">{fmtPrice(row.price)}</span>
+          <span className="num text-[15px] font-bold leading-none">{fmtPrice(row.price)}</span>
           <span
             className="pct-pill"
             style={{
@@ -319,7 +326,7 @@ function PillarListRow({
           type="button"
           aria-label={`Open ${row.ticker} details`}
           onClick={() => onOpen(row.ticker)}
-          className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3.5 text-left active:bg-[var(--surface2)]"
+          className="flex min-w-0 flex-1 items-center gap-2.5 px-3.5 py-3 text-left active:bg-[var(--surface2)]"
         >
           <span className="flex w-7 shrink-0 justify-center">
             <RankMark rank={rank} />
@@ -327,13 +334,13 @@ function PillarListRow({
           <TickerTile ticker={row.ticker} status={row.businessStatus} />
           <span className="min-w-0 flex-1 overflow-hidden">
             <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="num text-[17px] font-bold tracking-tight">{row.ticker}</span>
+              <span className="num text-[15px] font-bold tracking-tight">{row.ticker}</span>
               <BusinessBadge row={row} compact mode={mode} />
               <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-[var(--accent)]" title="Passes all 5 pillars">
                 <Check size={11} strokeWidth={3} aria-hidden /> 5/5
               </span>
             </span>
-            <span className="mt-0.5 block truncate text-[13px] text-[var(--dim)]">{row.name}</span>
+            <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">{row.name}</span>
             <span className="num mt-0.5 block truncate text-[11px] tracking-tight text-[var(--dim2)]">
               RVOL {row.rvol != null ? `${row.rvol.toFixed(1)}×` : "—"} · Float{" "}
               {row.sharesOut != null ? fmtShares(row.sharesOut) : "—"} · News{" "}
@@ -341,7 +348,7 @@ function PillarListRow({
             </span>
           </span>
           <span className="flex w-[112px] shrink-0 flex-col items-end gap-1.5">
-            <span className="num text-[17px] font-bold leading-none">{fmtPrice(row.price)}</span>
+            <span className="num text-[15px] font-bold leading-none">{fmtPrice(row.price)}</span>
             <span
               className="pct-pill"
               style={{
@@ -401,12 +408,12 @@ function FilteredRow({
   const list2Mode = mode === "list2";
   const outReason = list2Mode ? row.list2Reason : row.businessReason;
   return (
-    <div className="row-3d flex items-center gap-3 border-b border-[var(--border)] px-4 py-3.5 last:border-b-0">
+    <div className="row-3d flex items-center gap-2.5 border-b border-[var(--border)] px-3.5 py-3 last:border-b-0">
       <button
         type="button"
         aria-label={`Open filtered-out ${row.ticker} details`}
         onClick={() => onOpen(row.ticker)}
-        className="flex min-w-0 flex-1 items-center gap-3 text-left"
+        className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
       >
         <span className="flex w-7 shrink-0 justify-center">
           <RankMark rank={rank} />
@@ -414,16 +421,16 @@ function FilteredRow({
         <TickerTile ticker={row.ticker} status={row.businessStatus} />
         <span className="min-w-0 flex-1 overflow-hidden">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="num text-[17px] font-bold tracking-tight">{row.ticker}</span>
+            <span className="num text-[15px] font-bold tracking-tight">{row.ticker}</span>
             <BusinessBadge row={row} compact mode={mode} />
           </span>
-          <span className="mt-0.5 block truncate text-[13px] text-[var(--dim)]">{row.name}</span>
+          <span className="mt-0.5 block truncate text-xs text-[var(--dim)]">{row.name}</span>
           <span className="mt-0.5 block text-[11px] font-medium" style={{ color: "var(--loss)" }}>
             Out: {outReason}
           </span>
         </span>
         <span className="flex w-[112px] shrink-0 flex-col items-end gap-1.5">
-          <span className="num text-[17px] font-bold leading-none">{fmtPrice(row.price)}</span>
+          <span className="num text-[15px] font-bold leading-none">{fmtPrice(row.price)}</span>
           <span
             className="pct-pill"
             style={{ background: "linear-gradient(180deg, rgba(18,214,154,0.28), rgba(0,192,135,0.13))", color: "var(--gain)" }}
@@ -712,6 +719,14 @@ function DetailSheet({
           ))}
         </dl>
 
+        {/* Live candlestick chart (user, Dec 4): 10s / 15s / 30s / 1m /
+            5m, default 1m, black background with EMA 5 / 9 / 20 and
+            VWAP overlays. Sits below the price header and stats, above
+            the trade buttons. livePrice is the ~1s liveTick price from
+            the row (falling back to the 15s detail quote) so the
+            forming candle moves between the chart's 5s refetches. */}
+        <ChartPanel ticker={ticker} livePrice={row?.price ?? d?.price ?? null} liveVolume={row?.volume ?? null} />
+
         {/* Business-only verdict panel */}
         {status === "clean" && (
           <div className="mt-5 rounded-xl bg-[var(--halal-bg)] px-4 py-3 text-[13px] ring-1 ring-inset ring-[var(--accent)]/25">
@@ -989,7 +1004,7 @@ function DetailSheet({
             target="webull"
             rel="noreferrer"
             aria-label="Webull"
-            className="btn-3d flex min-h-[52px] items-center justify-center gap-1.5 rounded-2xl px-4 text-base font-bold"
+            className="btn-3d flex min-h-11 items-center justify-center gap-1.5 rounded-2xl px-4 text-[15px] font-bold"
           >
             Webull <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
           </a>
@@ -1009,7 +1024,7 @@ function DetailSheet({
             type="button"
             onClick={copyAndOpenWebullApp}
             aria-label="Copy ticker and open in Webull App"
-            className="flex min-h-[52px] items-center justify-center gap-1.5 rounded-2xl bg-[var(--surface2)] px-4 text-base font-bold shadow-md ring-1 ring-inset ring-white/10"
+            className="flex min-h-11 items-center justify-center gap-1.5 rounded-2xl bg-[var(--surface2)] px-4 text-[15px] font-bold shadow-md ring-1 ring-inset ring-white/10"
           >
             Copy &amp; Open Webull App <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
           </button>
@@ -1457,7 +1472,7 @@ export function App() {
                 aria-pressed={active}
                 aria-label={t.aria}
                 onClick={() => setListMode(t.key)}
-                className="rounded-2xl px-3 py-3 text-left"
+                className="rounded-2xl px-3 py-2.5 text-left"
                 style={
                   active
                     ? {
@@ -1467,7 +1482,7 @@ export function App() {
                     : { boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.06)" }
                 }
               >
-                <span className="flex items-center gap-1.5 text-sm font-extrabold tracking-tight" style={{ color: active ? "var(--accent)" : "var(--dim)" }}>
+                <span className="flex items-center gap-1.5 text-[13px] font-extrabold tracking-tight" style={{ color: active ? "var(--accent)" : "var(--dim)" }}>
                   {t.icon} {t.title}
                 </span>
                 <span className="mt-1 block text-[11px] leading-snug text-[var(--dim)]">{t.sub}</span>
@@ -1510,7 +1525,7 @@ export function App() {
                 aria-pressed={active}
                 aria-label={t.aria}
                 onClick={() => (isList2 ? setList2View(t.key) : setList1View(t.key))}
-                className="flex min-h-10 items-center justify-center gap-1.5 rounded-xl px-3 text-sm font-extrabold tracking-tight"
+                className="flex min-h-10 items-center justify-center gap-1.5 rounded-xl px-2.5 text-[13px] font-extrabold tracking-tight"
                 style={
                   active
                     ? {
@@ -1910,7 +1925,7 @@ export function App() {
               type="button"
               aria-expanded={showFiltered}
               onClick={() => setShowFiltered((v) => !v)}
-              className="flex w-full items-center justify-between rounded-2xl border px-4 py-3.5 font-bold shadow-lg"
+              className="flex w-full items-center justify-between rounded-2xl border px-3.5 py-3 text-[15px] font-bold shadow-lg"
               style={{ borderColor: "rgba(255,92,92,0.4)", background: "linear-gradient(180deg, rgba(255,92,92,0.18), rgba(255,92,92,0.09))", color: "var(--loss)", boxShadow: "inset 0 1px 0 rgba(255,255,255,0.08), 0 10px 24px rgba(0,0,0,0.35)" }}
             >
               <span className="inline-flex items-center gap-1.5">
