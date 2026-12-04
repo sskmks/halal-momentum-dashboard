@@ -4,7 +4,7 @@
 // No network, no DOM: these prove the EMA/VWAP math themselves.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyTickToCandles, bucketFor, emaSeries, mergeSeedCandles, vwapSeries } from "../build-test/indicators.mjs";
+import { applyTickToCandles, bucketFor, emaSeries, mergeSeedCandles, sortDedupeCandles, vwapSeries } from "../build-test/indicators.mjs";
 
 const approx = (a: number | null, b: number, eps = 1e-9) => {
   assert.ok(a !== null && Math.abs(a - b) < eps, `expected ${b}, got ${a}`);
@@ -91,4 +91,42 @@ test("live buffer: seed merge keeps the forming bucket tick-driven, seed wins cl
   assert.deepEqual(merged[1], { time: 110, open: 10.5, high: 10.8, low: 10.2, close: 10.6, volume: 50 });
   assert.deepEqual(merged[2], { time: 120, open: 10.5, high: 10.9, low: 10.5, close: 10.8, volume: 80 });
   assert.deepEqual(mergeSeedCandles([], seed), seed);
+});
+
+test("FIX 4: stale ticks (earlier bucket) are dropped, never appended out of order", () => {
+  // Buffer ends at bucket 110; a tick for bucket 100 is stale
+  // (clock skew / late tick) — appending it would make the buffer
+  // out-of-order and lightweight-charts would throw on update.
+  let buf = applyTickToCandles([], 110, 100, 0);
+  const dropped = applyTickToCandles(buf, 100, 99, 500);
+  assert.equal(dropped, buf); // same array, unchanged
+  assert.equal(dropped.length, 1);
+  assert.equal(dropped[0]?.time, 110);
+  // Same bucket still folds in; a later bucket still appends.
+  buf = applyTickToCandles(buf, 110, 101, 10);
+  assert.equal(buf.length, 1);
+  buf = applyTickToCandles(buf, 120, 102, 20);
+  assert.equal(buf.length, 2);
+});
+
+test("FIX 4: sortDedupeCandles gives strictly ascending, unique times for setData", () => {
+  const inList = [
+    { time: 120, open: 1, high: 1, low: 1, close: 1, volume: 1 },
+    { time: 100, open: 2, high: 2, low: 2, close: 2, volume: 2 },
+    { time: 110, open: 3, high: 3, low: 3, close: 3, volume: 3 },
+    { time: 100, open: 4, high: 4, low: 4, close: 4, volume: 4 }, // duplicate: last wins
+  ];
+  const out = sortDedupeCandles(inList);
+  assert.deepEqual(
+    out.map((c) => c.time),
+    [100, 110, 120],
+  );
+  assert.equal(out[0]?.open, 4); // last duplicate wins
+  assert.deepEqual(sortDedupeCandles([]), []);
+  // Already-sorted input passes through unchanged.
+  const sorted = [
+    { time: 100, open: 1, high: 1, low: 1, close: 1, volume: 1 },
+    { time: 110, open: 2, high: 2, low: 2, close: 2, volume: 2 },
+  ];
+  assert.deepEqual(sortDedupeCandles(sorted), sorted);
 });
