@@ -37,3 +37,4 @@ crons = ["* 8-23 * * MON-FRI", "* 0-1 * * SAT"]
 [assets]
 directory = "client/dist"
 binding = "ASSETS"
+# redeploy
