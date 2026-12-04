@@ -3,14 +3,18 @@
 // [1m] [5m], default 1m. Data is FREE, no key, no paid service.
 //
 // HOW THE CANDLES ARE BUILT (verified live Dec 4): Webull's intraday
-// chart endpoint returns ONLY the latest forming candle per request —
-// no history, whatever the params (only the daily type returns
-// history). So:
+// chart endpoint returns only the latest forming candle per request
+// UNLESS a timestamp is given — with ?timestamp=<unix-seconds> it
+// returns exactly the candle at that timestamp, so the server pages
+// the last 10 minutes of real history (see server.ts fetchWebullChart).
 //   • 1m / 5m are seeded with today's full 1m history from Yahoo
 //     Finance's free public chart API (5m aggregated from it), then
 //     keep growing live.
-//   • 10s / 15s / 30s are seeded with Webull's latest forming candle
-//     and then built live.
+//   • 10s / 15s / 30s are seeded with that real Webull history
+//     (10s = merged pairs of 5s candles, 30s = merged pairs of 15s)
+//     and then keep growing live; if the history fetch fails, they
+//     fall back to being built live from Webull's latest forming
+//     candle, exactly as before.
 //   • While the sheet is open, every ~1s live price tick (and the
 //     day-volume delta for the bucket) folds into the forming candle,
 //     so all five timeframes move second by second. A chart refetch
@@ -66,6 +70,55 @@ const TF_SECONDS: Record<ChartTimeframe, number> = {
   "5m": 300,
 };
 const CHART_HEIGHT = 260;
+
+// Hoisted style objects (Dec 4): passing a fresh inline style on
+// every render makes React re-apply it to the chart container on
+// every ~1s live-tick re-render — part of the repaint churn that
+// blacked the screen out on iOS. Module-level constants are
+// applied once.
+// The chart wrapper gets its own compositing layer (translateZ(0)
+// + will-change + isolation) so the lightweight-charts <canvas> is
+// isolated from the page's ~1s repaint churn; on iOS Safari that
+// churn could composite the canvas black. Same isolation on the
+// detail sheet panel in App.tsx.
+const CHART_WRAPPER_STYLE: React.CSSProperties = {
+  background: "#000000",
+  transform: "translateZ(0)",
+  willChange: "transform",
+  isolation: "isolate",
+};
+const CHART_CONTAINER_STYLE: React.CSSProperties = {
+  height: CHART_HEIGHT,
+  width: "100%",
+  background: "#000000",
+};
+
+// Countdown to the current candle's close (M:SS — "0:08" on 10s,
+// "4:17" on 5m), aligned to the active timeframe's bucket via
+// wall-clock time, so it follows timeframe switches instantly.
+// Its own component with its own 1s interval (Dec 4): the interval
+// used to live on ChartPanel and re-render the WHOLE panel — chart
+// container, legend, OHLCV — every second on top of the ~1s
+// live-tick updates. Now only this span re-renders.
+function CountdownPill({ timeframe }: { timeframe: ChartTimeframe }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const tfSeconds = TF_SECONDS[timeframe];
+  const remain = tfSeconds - (Math.floor(nowMs / 1000) % tfSeconds);
+  const countdown = `${Math.floor(remain / 60)}:${String(remain % 60).padStart(2, "0")}`;
+  return (
+    <span
+      className="num rounded-md px-1.5 py-0.5 normal-case tracking-normal"
+      style={{ background: "rgba(18,214,154,0.15)", color: "#12d69a" }}
+      aria-label={`Candle closes in ${countdown}`}
+    >
+      {countdown}
+    </span>
+  );
+}
 
 const LINES = [
   { key: "ema5", label: "EMA (5)", color: "#12d69a", period: 5 },
@@ -133,73 +186,76 @@ export function ChartPanel({
     close: number;
     volume: number;
   } | null>(null);
-  // Wall clock, ticking every second, for the candle countdown.
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  // Countdown: seconds left in the current candle, M:SS (e.g. "0:08"
-  // on 10s, "4:17" on 5m). Aligned to the active timeframe's bucket
-  // via wall-clock time, so it follows timeframe switches instantly.
-  const tfSeconds = TF_SECONDS[timeframe];
-  const countdownRemain = tfSeconds - (Math.floor(nowMs / 1000) % tfSeconds);
-  const countdown = `${Math.floor(countdownRemain / 60)}:${String(countdownRemain % 60).padStart(2, "0")}`;
+  // (The countdown lives in its own CountdownPill component so its
+  // 1s tick doesn't re-render this whole panel — see above.)
 
   const chartQuery = useQuery({
     queryKey: ["chart", ticker, timeframe],
     queryFn: () => api.getChart({ ticker, timeframe }),
     // Live: a fresh seed every 5s while the sheet is open. The
-    // Worker caches each (ticker, timeframe) for ~5–10s, so this
-    // never hammers Yahoo or Webull.
+    // Worker caches each (ticker, timeframe) history for 60s and
+    // only re-fetches the newest buckets after that, so this never
+    // hammers Yahoo or Webull.
     refetchInterval: 5_000,
   });
 
-  // Tick the wall clock once a second so the countdown moves.
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
   // Create the chart once (black background, dashboard gain/loss candles).
+  // Width guard (Dec 4): if the sheet is still laying out, the
+  // container is 0 wide — creating a 0-width chart makes
+  // lightweight-charts misbehave and has been linked to the iOS
+  // blackout. In that case wait for the ResizeObserver to fire
+  // with a real width, then create it and repaint from the buffer.
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    const chart = createChart(container, {
-      width: container.clientWidth,
-      height: CHART_HEIGHT,
-      layout: { background: { type: ColorType.Solid, color: "#000000" }, textColor: "#93a1af" },
-      grid: { vertLines: { color: "rgba(255,255,255,0.06)" }, horzLines: { color: "rgba(255,255,255,0.06)" } },
-      crosshair: { vertLine: { color: "#647383" }, horzLine: { color: "#647383" } },
-      rightPriceScale: { borderColor: "#232d38" },
-      timeScale: { borderColor: "#232d38", timeVisible: true, secondsVisible: true },
-    });
-    const candleSeries = chart.addSeries(CandlestickSeries, {
-      upColor: "#12d69a",
-      downColor: "#ff6363",
-      wickUpColor: "#12d69a",
-      wickDownColor: "#ff6363",
-      borderVisible: false,
-    });
-    chartRef.current = chart;
-    candleSeriesRef.current = candleSeries;
-    for (const line of LINES) {
-      lineSeriesRef.current[line.key] = chart.addSeries(LineSeries, {
-        color: line.color,
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        crosshairMarkerVisible: false,
+    let chart: IChartApi | null = null;
+    const create = () => {
+      if (chart || container.clientWidth === 0) return;
+      chart = createChart(container, {
+        width: container.clientWidth,
+        height: CHART_HEIGHT,
+        layout: { background: { type: ColorType.Solid, color: "#000000" }, textColor: "#93a1af" },
+        grid: { vertLines: { color: "rgba(255,255,255,0.06)" }, horzLines: { color: "rgba(255,255,255,0.06)" } },
+        crosshair: { vertLine: { color: "#647383" }, horzLine: { color: "#647383" } },
+        rightPriceScale: { borderColor: "#232d38" },
+        timeScale: { borderColor: "#232d38", timeVisible: true, secondsVisible: true },
       });
-    }
+      const candleSeries = chart.addSeries(CandlestickSeries, {
+        upColor: "#12d69a",
+        downColor: "#ff6363",
+        wickUpColor: "#12d69a",
+        wickDownColor: "#ff6363",
+        borderVisible: false,
+      });
+      chartRef.current = chart;
+      candleSeriesRef.current = candleSeries;
+      for (const line of LINES) {
+        lineSeriesRef.current[line.key] = chart.addSeries(LineSeries, {
+          color: line.color,
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        });
+      }
+      // The chart may have been created after candles already
+      // arrived — repaint from the active timeframe's buffer.
+      applyCandles(buffersRef.current[timeframeRef.current]);
+    };
+    create();
     const ro = new ResizeObserver(() => {
-      chart.applyOptions({ width: container.clientWidth });
+      create();
+      if (chart) chart.applyOptions({ width: container.clientWidth });
     });
     ro.observe(container);
     return () => {
       ro.disconnect();
-      chart.remove();
+      chart?.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
       lineSeriesRef.current = { ema5: null, ema9: null, ema20: null, vwap: null };
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Push a full candle set (plus all four indicator lines) into the chart.
@@ -354,14 +410,9 @@ export function ChartPanel({
           />
           {chartQuery.isFetching ? "Updating" : "Live"}
           {/* Countdown to the current candle's close (M:SS), ticking
-              every second — Robinhood shows "0:08" next to the price. */}
-          <span
-            className="num rounded-md px-1.5 py-0.5 normal-case tracking-normal"
-            style={{ background: "rgba(18,214,154,0.15)", color: "#12d69a" }}
-            aria-label={`Candle closes in ${countdown}`}
-          >
-            {countdown}
-          </span>
+              every second — Robinhood shows "0:08" next to the price.
+              Own component: its 1s tick re-renders only this pill. */}
+          <CountdownPill timeframe={timeframe} />
         </span>
       </div>
       {/* OHLCV of the forming candle, Robinhood style: "O 452.04
@@ -392,8 +443,8 @@ export function ChartPanel({
           </span>
         </span>
       </div>
-      <div className="relative overflow-hidden rounded-2xl ring-1 ring-inset ring-white/10" style={{ background: "#000000" }}>
-        <div ref={containerRef} style={{ height: CHART_HEIGHT, width: "100%", background: "#000000" }} />
+      <div className="relative overflow-hidden rounded-2xl ring-1 ring-inset ring-white/10" style={CHART_WRAPPER_STYLE}>
+        <div ref={containerRef} style={CHART_CONTAINER_STYLE} />
         {hasData && (
           <div className="pointer-events-none absolute left-2 top-2 flex flex-wrap gap-x-3 gap-y-0.5 rounded-lg bg-black/60 px-2 py-1 text-[11px] font-semibold">
             {LINES.map((line) => (
