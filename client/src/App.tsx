@@ -640,7 +640,11 @@ function DetailSheet({
       : undefined;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-[3px]" role="dialog" aria-modal="true" aria-label={`${ticker} details`}>
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70" role="dialog" aria-modal="true" aria-label={`${ticker} details`}>
+      {/* Backdrop: dim only, NO backdrop-blur. Dec 4: the blur plus the
+          chart's canvas turned the whole iPhone screen black when a
+          ticker was tapped (known iOS backdrop-filter compositing bug);
+          removing the blur keeps the dim and fixes the black screen. */}
       <div className="sheet-3d max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-[26px] p-5 pb-8">
         <div className="mx-auto mb-4 h-1.5 w-11 rounded-full bg-[var(--surface3)] shadow-inner" aria-hidden />
         <div className="mb-1 flex items-start justify-between gap-3">
