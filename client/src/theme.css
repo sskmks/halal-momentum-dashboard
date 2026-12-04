@@ -1,0 +1,368 @@
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700;800&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --font-sans: "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+/* Premium 3D trading-app theme: deep charcoal scene, layered surfaces lit
+   from above (inset top highlights), deep soft shadows, and an emerald glow
+   reserved for the hero and primary actions. Dark in both system modes —
+   the user asked for a legit dark trading app. */
+:root {
+  color-scheme: dark;
+  --bg: #060809;
+  --surface: #12161c;
+  --surface2: #1a2029;
+  --surface3: #242d39;
+  --text: #f4f7f5;
+  --dim: #93a1af;
+  --dim2: #647383;
+  --border: #232d38;
+  --accent: #00c087;
+  --accent-dim: #00a372;
+  --accent-text: #03130c;
+  --gain: #12d69a;
+  --gain-bg: rgba(0, 192, 135, 0.14);
+  --loss: #ff6363;
+  --loss-bg: rgba(255, 92, 92, 0.12);
+  --warn: #f7b955;
+  --warn-bg: rgba(245, 176, 76, 0.13);
+  --halal-bg: rgba(0, 192, 135, 0.15);
+  --hero-bg: linear-gradient(150deg, #0b4a34 0%, #073626 42%, #0a1f1a 72%, #0d141b 100%);
+  --card-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 1px 2px rgba(0, 0, 0, 0.5),
+    0 10px 28px rgba(0, 0, 0, 0.38),
+    0 24px 56px rgba(0, 0, 0, 0.22);
+  --radius: 14px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+body {
+  font-family: var(--font-sans);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Scene: fixed ambient light + faint chart grid behind the page ---- */
+.scene {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  background:
+    radial-gradient(110% 55% at 50% -12%, rgba(0, 192, 135, 0.16) 0%, rgba(0, 192, 135, 0.045) 42%, transparent 68%),
+    radial-gradient(70% 40% at 88% 8%, rgba(64, 140, 255, 0.07) 0%, transparent 60%),
+    linear-gradient(180deg, #0a0e12 0%, #060809 340px);
+}
+.scene::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.028) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.028) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(90% 480px at 50% 0%, black 0%, transparent 100%);
+  -webkit-mask-image: radial-gradient(90% 480px at 50% 0%, black 0%, transparent 100%);
+}
+.scene::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(120% 90% at 50% 110%, transparent 55%, rgba(0, 0, 0, 0.5) 100%);
+}
+
+/* ---- Layered 3D surfaces ---- */
+.card {
+  background: linear-gradient(180deg, #151b23 0%, #10141a 100%);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--card-shadow);
+}
+
+.card-3d {
+  position: relative;
+  background: linear-gradient(180deg, #161d26 0%, #0f1319 100%);
+  border: 1px solid #26313e;
+  border-radius: 20px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.45),
+    0 2px 4px rgba(0, 0, 0, 0.5),
+    0 16px 36px rgba(0, 0, 0, 0.42),
+    0 32px 64px rgba(0, 0, 0, 0.2);
+}
+
+/* Stat tile: small raised plate with a colored light strip on top */
+.stat-3d {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(165deg, #18202a 0%, #10151c 78%);
+  border: 1px solid #26313e;
+  border-radius: 16px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 -10px 18px rgba(0, 0, 0, 0.28),
+    0 8px 20px rgba(0, 0, 0, 0.4);
+}
+.stat-3d::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--stat-glow, rgba(255, 255, 255, 0.25)), transparent);
+  opacity: 0.85;
+}
+
+/* Ticker monogram tile: a physical-feeling chip that carries the symbol */
+.tile-3d {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 13px;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #eafff6;
+  background: linear-gradient(155deg, #1d5c44 0%, #0e3a2a 55%, #092419 100%);
+  border: 1px solid rgba(60, 232, 178, 0.28);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -8px 14px rgba(0, 0, 0, 0.35),
+    0 6px 14px rgba(0, 0, 0, 0.45),
+    0 2px 5px rgba(0, 60, 40, 0.5);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+.tile-3d.tile-warn {
+  color: #fff6e8;
+  background: linear-gradient(155deg, #6b4a17 0%, #45300d 55%, #2c1e07 100%);
+  border-color: rgba(247, 185, 85, 0.32);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -8px 14px rgba(0, 0, 0, 0.35),
+    0 6px 14px rgba(0, 0, 0, 0.45);
+}
+.tile-3d.tile-loss {
+  color: #ffecec;
+  background: linear-gradient(155deg, #5f2323 0%, #3d1515 55%, #260d0d 100%);
+  border-color: rgba(255, 120, 120, 0.3);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 -8px 14px rgba(0, 0, 0, 0.35),
+    0 6px 14px rgba(0, 0, 0, 0.45);
+}
+
+/* Primary action: raised emerald key with a lit top edge */
+.btn-3d {
+  background: linear-gradient(180deg, #17d69d 0%, #00b57f 58%, #009a6c 100%);
+  color: var(--accent-text);
+  border: 1px solid rgba(90, 255, 200, 0.35);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    inset 0 -2px 0 rgba(0, 70, 48, 0.45),
+    0 8px 22px rgba(0, 192, 135, 0.38),
+    0 2px 6px rgba(0, 0, 0, 0.45);
+  transition: transform 120ms ease, box-shadow 120ms ease, filter 120ms ease;
+}
+.btn-3d:hover { filter: brightness(1.05); }
+.btn-3d:active {
+  transform: translateY(1.5px) scale(0.99);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    inset 0 -1px 0 rgba(0, 70, 48, 0.4),
+    0 3px 10px rgba(0, 192, 135, 0.3),
+    0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+/* ---- Hero: the #1 gainer, staged with depth ---- */
+.hero-wrap {
+  perspective: 1100px;
+}
+.hero-3d {
+  position: relative;
+  transform-style: preserve-3d;
+  background: var(--hero-bg);
+  border: 1px solid rgba(60, 232, 178, 0.3);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -24px 44px rgba(0, 0, 0, 0.38),
+    0 2px 6px rgba(0, 0, 0, 0.5),
+    0 22px 44px rgba(0, 0, 0, 0.5),
+    0 34px 80px rgba(0, 90, 62, 0.35);
+  transition: transform 180ms ease, box-shadow 180ms ease;
+}
+.hero-3d:active {
+  transform: translateY(2px) scale(0.995);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -24px 44px rgba(0, 0, 0, 0.38),
+    0 10px 24px rgba(0, 0, 0, 0.5),
+    0 18px 44px rgba(0, 90, 62, 0.3);
+}
+/* Diagonal light sweep across the hero face */
+.hero-shine {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+}
+.hero-shine::before {
+  content: "";
+  position: absolute;
+  top: -70%;
+  bottom: -70%;
+  left: -25%;
+  width: 46%;
+  transform: rotate(18deg);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.09), transparent);
+}
+/* Soft floor shadow the hero appears to float above */
+.hero-floor {
+  height: 18px;
+  margin: 2px 34px 0;
+  border-radius: 50%;
+  background: radial-gradient(50% 100% at 50% 50%, rgba(0, 0, 0, 0.55), transparent 70%);
+  filter: blur(2px);
+}
+
+/* Gain/loss pill: gradient chip with a lit top edge and a drop shadow */
+.pct-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 78px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.15;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -6px 10px rgba(0, 0, 0, 0.16),
+    0 3px 8px rgba(0, 0, 0, 0.32);
+}
+
+/* Halal verdict badges get the same raised-chip treatment */
+.badge-3d {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.13),
+    0 2px 5px rgba(0, 0, 0, 0.3);
+}
+
+/* Search well: sunken, so it reads as carved into the surface */
+.input-well {
+  background: linear-gradient(180deg, #0b0f14 0%, #10151c 100%);
+  border: 1px solid #26313e;
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.6),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.04),
+    0 1px 0 rgba(255, 255, 255, 0.03);
+}
+.input-well:focus {
+  border-color: rgba(0, 192, 135, 0.55);
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.6),
+    0 0 0 3px rgba(0, 192, 135, 0.18);
+  outline: none;
+}
+
+/* List rows settle a touch as you press them */
+.row-3d {
+  transition: background 120ms ease, transform 120ms ease;
+}
+.row-3d:active { transform: scale(0.998); }
+
+/* Rank medals for the top of the board */
+.rank-1, .rank-2, .rank-3 {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 9px;
+  font-size: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    inset 0 -6px 10px rgba(0, 0, 0, 0.25),
+    0 3px 7px rgba(0, 0, 0, 0.4);
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.45);
+}
+.rank-1 { background: linear-gradient(160deg, #ffd968, #d99a16); color: #2a1c00; }
+.rank-2 { background: linear-gradient(160deg, #e8eef4, #9fb0c1); color: #1d2733; }
+.rank-3 { background: linear-gradient(160deg, #eda26a, #b06a2e); color: #2b1600; }
+
+/* Detail sheet: a panel that rises over a dimmed stage */
+.sheet-3d {
+  background: linear-gradient(180deg, #171e27 0%, #10141a 30%);
+  border-top: 1px solid #2c3947;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 -18px 48px rgba(0, 0, 0, 0.6);
+  animation: sheet-up 240ms cubic-bezier(0.32, 0.72, 0.35, 1);
+}
+@keyframes sheet-up {
+  from { transform: translateY(26px); opacity: 0.4; }
+  to { transform: translateY(0); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sheet-3d { animation: none; }
+  .btn-3d, .hero-3d, .row-3d { transition: none; }
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+  input:focus-visible, textarea:focus-visible, button:focus-visible, a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+/* ---- Cloudflare replacement for the Muse SafeAreaTopScrim ---- */
+/* Standard CSS safe-area support (iPhone notch / gesture bar). The
+   spacer reserves env(safe-area-inset-top) at the top of the page,
+   and the app root also pads the bottom for the home indicator. */
+.safe-area-top {
+  height: env(safe-area-inset-top, 0px);
+  background: #0a0e12;
+}
+.app-root {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

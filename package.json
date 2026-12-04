@@ -1,0 +1,41 @@
+{
+  "dependencies": {
+    "@tanstack/react-query": "5.100.10",
+    "drizzle-orm": "0.45.2",
+    "lucide-react": "^1.86.0",
+    "react": "19.2.5",
+    "react-dom": "19.2.5",
+    "recharts": "2.15.3",
+    "zod": "4.4.3"
+  },
+  "description": "Halal momentum stock dashboard (Webull Top Gainers, business-only halal screen, 5 Pillars) \u2014 standalone Cloudflare Pages + Workers + D1 build.",
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "^4.4.1",
+    "drizzle-kit": "^0.31.0",
+    "tailwindcss": "4.1.13",
+    "typescript": "5.6.3",
+    "vite": "^6.3.5",
+    "wrangler": "^4.0.0"
+  },
+  "name": "halal-dashboard-cloudflare",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p worker/tsconfig.json",
+    "build": "npm run typecheck && vite build",
+    "build:worker": "tsc --noEmit -p worker/tsconfig.json && wrangler deploy --dry-run",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate:local": "wrangler d1 migrations apply halal-dashboard --local",
+    "db:migrate:remote": "wrangler d1 migrations apply halal-dashboard --remote",
+    "deploy:pages": "vite build && wrangler pages deploy client/dist --project-name halal-dashboard",
+    "deploy:worker": "wrangler deploy",
+    "dev": "vite --config vite.config.ts",
+    "dev:worker": "wrangler dev --local",
+    "preview": "vite preview",
+    "test": "node tests/run.mjs"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

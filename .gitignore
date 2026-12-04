@@ -1,0 +1,8 @@
+node_modules/
+client/dist/
+worker/dist/
+.dev.vars
+.wrangler/
+.env
+*.zip
+build-test/

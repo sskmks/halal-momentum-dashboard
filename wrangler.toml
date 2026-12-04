@@ -1,0 +1,36 @@
+# Cloudflare Workers — Halal Dashboard API
+# Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
+name = "halal-dashboard-api"
+main = "worker/src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# ---- Database: Cloudflare D1 (free tier: 5 GB storage, 25M rows read/day) ----
+# Create it once with:  wrangler d1 create halal-dashboard
+# Then paste the returned database_id below (and run the migrations).
+[[d1_databases]]
+binding = "DB"
+database_name = "halal-dashboard"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# ---- Scheduled background scans: Cloudflare Cron Triggers ----
+# Cloudflare cron is UTC and cannot do DST. The schedule below fires
+# every minute, Mon–Fri, across the whole UTC window that covers
+# 4:00 AM–8:00 PM Eastern in BOTH EST (UTC-5) and EDT (UTC-4):
+#   4:00 AM ET = 09:00 UTC (EST) / 08:00 UTC (EDT)
+#   8:00 PM ET = 01:00 UTC next day (EST) / 00:00 UTC next day (EDT)
+# So the trigger runs 08:00–01:00 UTC, Mon–Fri (plus Sat 00:00–01:00
+# UTC, which is still Fri evening ET). The Worker itself is the
+# authority: refreshScan no-ops outside 4:00 AM–8:00 PM ET on
+# weekdays (inRefreshWindow() in worker/src/server.ts), so stray
+# fires cost nothing and never overwrite the snapshot.
+# NOTE: "* * * * *" (every minute) counts as one cron trigger; the
+# free tier includes Cron Triggers. If you prefer fewer invocations,
+# change the schedule to "*/5 * * * *" (every 5 minutes) — the
+# dashboard's liveTick still refreshes every ~1s while it is open.
+[triggers]
+crons = ["* 8-23 * * MON-FRI", "* 0-1 * * SAT"]
+# Two entries only: together they cover 08:00 UTC Monday through
+# 01:59 UTC Saturday — i.e. 4:00 AM ET Monday to 8:00 PM ET Friday
+# in both EST (UTC-5) and EDT (UTC-4). The ET gate in code still
+# enforces the exact window, so stray fires are cheap no-ops.

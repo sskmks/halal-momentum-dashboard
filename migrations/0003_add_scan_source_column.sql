@@ -1,0 +1,1 @@
+ALTER TABLE scan_meta ADD COLUMN source TEXT NOT NULL DEFAULT '1d';

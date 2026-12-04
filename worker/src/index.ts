@@ -1,0 +1,127 @@
+// Cloudflare Worker entrypoint: HTTP API + Cron Triggers.
+// Replaces the Muse server-actions runtime. Every action in
+// ./server.ts becomes a POST /api/<actionName> endpoint with the same
+// request/response JSON shapes, so the React client is unchanged apart
+// from its transport (see client/src/api.ts).
+//
+//   GET  /api/health            -> { ok: true, time }
+//   POST /api/getDashboard      -> dashboard snapshot (see server.ts)
+//   POST /api/liveTick          -> fresh Webull tick + dashboard
+//   POST /api/refreshScan       -> { source: "manual" | "scheduled" }
+//   POST /api/runHalalSweep     -> full MX/Musaffa/Zoya coverage pass
+//   POST /api/setBusinessOverride, /api/importHalalList,
+//        /api/addHalalTicker, /api/removeHalalTicker,
+//        /api/clearHalalList, /api/toggleStar, /api/getTickerDetail
+//
+// Auth: reads are public (the data is public market data). Mutations
+// (stars, overrides, halal list) are protected ONLY if you set the
+// API_TOKEN secret in Cloudflare (see README / .env.example). If it is
+// set, mutations require header `x-api-token: <token>`; if it is not
+// set, the API is open — fine for a personal deployment behind an
+// unlisted URL, but set the token if you share the link.
+//
+// Cron: wrangler.toml fires every minute, Mon–Fri. The handler itself
+// gates on the ET window (4:00 AM–8:00 PM ET, weekdays) via
+// inRefreshWindow() in server.ts, so out-of-window ticks are cheap
+// no-ops. Cloudflare cron is UTC — see README for the UTC conversion
+// and why the in-code ET gate (not the cron expression) is the
+// authority on the window.
+
+import { Actions, ctxFor, getDb, setHalalMaxPerScan, type Env } from "./server";
+
+const MUTATIONS = new Set([
+  "setBusinessOverride",
+  "importHalalList",
+  "addHalalTicker",
+  "removeHalalTicker",
+  "clearHalalList",
+  "toggleStar",
+]);
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, x-api-token, Authorization",
+};
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json", ...CORS },
+  });
+}
+
+function applyEnv(env: Env): void {
+  if (env.HALAL_MAX_PER_SCAN) {
+    const n = Number(env.HALAL_MAX_PER_SCAN);
+    if (Number.isFinite(n)) setHalalMaxPerScan(n);
+  }
+}
+
+async function runAction(env: Env, name: keyof typeof Actions, body: unknown): Promise<Response> {
+  const action = Actions[name];
+  if (!action) return json({ error: `unknown action: ${name}` }, 404);
+  const parsed = action.request.safeParse(body ?? {});
+  if (!parsed.success) {
+    return json({ error: "invalid request", details: parsed.error.flatten() }, 400);
+  }
+  try {
+    const ctx = ctxFor(getDb(env));
+    const out = await (action.handler as (ctx: unknown, args: unknown) => Promise<unknown>)(ctx, parsed.data);
+    const checked = action.response.safeParse(out);
+    if (!checked.success) {
+      console.error(`[api] ${name}: response failed validation`, checked.error.flatten());
+      return json({ error: "server returned an unexpected response" }, 500);
+    }
+    return json(checked.data);
+  } catch (e) {
+    console.error(`[api] ${name} failed`, e);
+    return json({ error: e instanceof Error ? e.message : "action failed" }, 500);
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    applyEnv(env);
+    const url = new URL(request.url);
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS });
+    }
+    if (url.pathname === "/api/health" && request.method === "GET") {
+      return json({ ok: true, time: new Date().toISOString() });
+    }
+    const m = /^\/api\/([A-Za-z]+)$/.exec(url.pathname);
+    if (m && request.method === "POST") {
+      const name = m[1] as keyof typeof Actions;
+      if (MUTATIONS.has(name) && env.API_TOKEN) {
+        const token = request.headers.get("x-api-token") ?? request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "");
+        if (token !== env.API_TOKEN) return json({ error: "unauthorized" }, 401);
+      }
+      let body: unknown = {};
+      try {
+        body = await request.json();
+      } catch {
+        body = {};
+      }
+      return runAction(env, name, body);
+    }
+    return json({ error: "not found" }, 404);
+  },
+
+  // Cloudflare Cron Trigger (wrangler.toml: every minute, Mon–Fri).
+  // Same job the Muse `halal-dashboard-intraday` / `premarket` crons
+  // did: a full scan, gated on the ET window inside refreshScan.
+  async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
+    applyEnv(env);
+    try {
+      const ctx = ctxFor(getDb(env));
+      const refreshScan = Actions.refreshScan;
+      if (!refreshScan) return;
+      await (refreshScan.handler as (ctx: unknown, args: unknown) => Promise<unknown>)(ctx, {
+        source: "scheduled",
+      });
+    } catch (e) {
+      console.error("[cron] refreshScan failed", e);
+    }
+  },
+};

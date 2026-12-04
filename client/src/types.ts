@@ -1,0 +1,125 @@
+// Response types for the Cloudflare Worker API (/api/*).
+// These mirror the zod response schemas in worker/src/server.ts
+// (scanRowOut / dashboardResponse / getTickerDetail response).
+// Keep the two in sync if the server shapes ever change.
+
+export type BusinessStatus = "clean" | "haram" | "unknown";
+export type SourceStatus = "compliant" | "not_compliant" | "doubtful" | "unknown";
+export type SourceName = "MX" | "Musaffa" | "Zoya";
+export type List2Verdict = "halal" | "out" | "check";
+
+export interface ScanRow {
+  ticker: string;
+  name: string;
+  price: number;
+  change: number;
+  pctChange: number;
+  volume: number;
+  marketCap: number;
+  nasdaqUrl: string;
+  sector: string;
+  industry: string;
+  businessStatus: BusinessStatus;
+  businessReason: string;
+  inHalalList: boolean;
+  starred: boolean;
+  avgVol: number | null;
+  rvol: number | null;
+  sharesOut: number | null;
+  newsTitle: string | null;
+  newsUrl: string | null;
+  newsAt: string | null;
+  pillarsPassed: number;
+  mxStatus: SourceStatus;
+  mxAt: string | null;
+  musaffaStatus: SourceStatus;
+  musaffaAt: string | null;
+  zoyaStatus: SourceStatus;
+  zoyaAt: string | null;
+  halalSources: SourceName[];
+  list2Verdict: List2Verdict;
+  list2Reason: string;
+}
+
+export interface BusinessOverride {
+  ticker: string;
+  status: "clean" | "haram";
+  reason: string;
+}
+
+export interface DashboardResponse {
+  asOf: string | null;
+  sourceLabel: string;
+  totalInRange: number;
+  gainersCount: number;
+  cleanCount: number;
+  haramCount: number;
+  unknownCount: number;
+  cleanMovers: ScanRow[];
+  gainThreshold: number;
+  pillarCount: number;
+  pillarMovers: ScanRow[];
+  marketGainers: ScanRow[];
+  haramFiltered: ScanRow[];
+  list2PassCount: number;
+  list2CheckCount: number;
+  list2OutCount: number;
+  list2FilteredCount: number;
+  list2Gainers: ScanRow[];
+  list2Filtered: ScanRow[];
+  list2PillarCount: number;
+  list2PillarMovers: ScanRow[];
+  overrides: BusinessOverride[];
+  halalCount: number;
+  halalTickers: string[];
+  starredTickers: string[];
+  marketOpen: boolean;
+  live: boolean;
+  liveBackedOff: boolean;
+}
+
+export interface TickerDetail {
+  found: boolean;
+  name: string | null;
+  price: number | null;
+  change: number | null;
+  changePercent: number | null;
+  high: number | null;
+  low: number | null;
+  week52High: number | null;
+  week52Low: number | null;
+  marketCap: number | null;
+  asOf: string | null;
+  webullUrl: string | null;
+  businessStatus: BusinessStatus;
+  businessReason: string;
+  sector: string;
+  industry: string;
+  inHalalList: boolean;
+  hasOverride: boolean;
+  mxStatus: SourceStatus;
+  mxAt: string | null;
+  musaffaStatus: SourceStatus;
+  musaffaAt: string | null;
+  zoyaStatus: SourceStatus;
+  zoyaAt: string | null;
+  halalSources: SourceName[];
+  list2Verdict: List2Verdict;
+  list2Reason: string;
+}
+
+export interface RefreshResponse {
+  ok: boolean;
+  skipped: boolean;
+  totalInRange: number;
+  stored: number;
+}
+
+export interface SweepResponse {
+  ok: boolean;
+  checkedTickers: number;
+  gainersChecked: number;
+  list2HalalCount: number;
+  list2OutCount: number;
+  list2CheckCount: number;
+}
