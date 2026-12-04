@@ -477,9 +477,11 @@ function CrossCheck({ ticker }: { ticker: string }) {
         <ShieldCheck size={15} style={{ color: "var(--accent)" }} aria-hidden />
         Cross-check this stock
       </h3>
-      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-        Verify {ticker} on the checkers you use — each button opens this stock's own halal page there.
-      </p>
+      <CollapsibleText title="About the cross-check" className="mt-1">
+        <p className="text-xs leading-relaxed text-[var(--dim)]">
+          Verify {ticker} on the checkers you use — each button opens this stock's own halal page there.
+        </p>
+      </CollapsibleText>
       <div className="mt-2.5 grid grid-cols-3 gap-2">
         {links.map((l) => (
           <a
@@ -708,29 +710,35 @@ function DetailSheet({
         {status === "clean" && (
           <div className="mt-5 rounded-xl bg-[var(--halal-bg)] px-4 py-3 text-[13px] ring-1 ring-inset ring-[var(--accent)]/25">
             <strong style={{ color: "var(--accent)" }}>✓ Business clean — {reason}.</strong>
-            <span className="text-[var(--dim)]">
-              {mode === "list2"
-                ? " That's the List 1 verdict. List 2 doesn't use the business screen — it checks Muslim Xchange, Musaffa and Zoya in the panel below, and halal on any one of them is enough."
-                : " Only the business was checked. Debt, interest and cash ratios are not checked at all in List 1, per your rule."}
-            </span>
+            <CollapsibleText title="Why this verdict" className="mt-1">
+              <span className="text-[13px] text-[var(--dim)]">
+                {mode === "list2"
+                  ? " That's the List 1 verdict. List 2 doesn't use the business screen — it checks Muslim Xchange, Musaffa and Zoya in the panel below, and halal on any one of them is enough."
+                  : " Only the business was checked. Debt, interest and cash ratios are not checked at all in List 1, per your rule."}
+              </span>
+            </CollapsibleText>
           </div>
         )}
         {status === "haram" && (
           <div className="mt-5 rounded-xl bg-[var(--loss-bg)] px-4 py-3 text-[13px] ring-1 ring-inset ring-[var(--loss)]/25">
             <strong style={{ color: "var(--loss)" }}>✕ Filtered out — haram business: {reason}.</strong>
-            <span className="text-[var(--dim)]">
-              {mode === "list2"
-                ? " That's the List 1 business screen. List 2 goes by Muslim Xchange, Musaffa and Zoya only — see the panel below for this stock's List 2 verdict."
-                : " This is why it's not in the Webull Top Gainers list. If the screen got it wrong, mark it clean below and it comes back."}
-            </span>
+            <CollapsibleText title="Why this verdict" className="mt-1">
+              <span className="text-[13px] text-[var(--dim)]">
+                {mode === "list2"
+                  ? " That's the List 1 business screen. List 2 goes by Muslim Xchange, Musaffa and Zoya only — see the panel below for this stock's List 2 verdict."
+                  : " This is why it's not in the Webull Top Gainers list. If the screen got it wrong, mark it clean below and it comes back."}
+              </span>
+            </CollapsibleText>
           </div>
         )}
         {status === "unknown" && (
           <div className="mt-5 rounded-xl bg-[var(--warn-bg)] px-4 py-3 text-[13px] ring-1 ring-inset ring-[var(--warn)]/25">
             <strong className="text-[var(--warn)]">Business not verified yet.</strong>
-            <span className="text-[var(--dim)]">
-              {" "}{reason} Check what this company actually does, then mark it clean or haram below — your call sticks for every future scan.
-            </span>
+            <CollapsibleText title="Why this verdict" className="mt-1">
+              <span className="text-[13px] text-[var(--dim)]">
+                {" "}{reason} Check what this company actually does, then mark it clean or haram below — your call sticks for every future scan.
+              </span>
+            </CollapsibleText>
           </div>
         )}
         {/* List 2 panel: the three halal sources' own verdicts for
@@ -810,15 +818,17 @@ function DetailSheet({
                   </div>
                 ))}
               </dl>
-              <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-                {d?.list2Reason ?? row?.list2Reason ?? ""} List 2's whole rule: the stock is in Webull's Top
-                Gainers (all prices — no limit) and at least ONE of Muslim Xchange, Musaffa or Zoya calls it halal — any one
-                is enough, it does not need all three. Each verdict above is that checker's own public
-                verdict for {ticker}, read from its page during the scan; each screens with its own
-                AAOIFI-based standards. If none of the three calls it halal, the stock stays out of List 2 —
-                and if none has a verdict for it yet, it is badged CHECK, never halal, until one of them
-                checks it.
-              </p>
+              <CollapsibleText title="How List 2 works" className="mt-2">
+                <p className="text-xs leading-relaxed text-[var(--dim)]">
+                  {d?.list2Reason ?? row?.list2Reason ?? ""} List 2's whole rule: the stock is in Webull's Top
+                  Gainers (all prices — no limit) and at least ONE of Muslim Xchange, Musaffa or Zoya calls it halal — any one
+                  is enough, it does not need all three. Each verdict above is that checker's own public
+                  verdict for {ticker}, read from its page during the scan; each screens with its own
+                  AAOIFI-based standards. If none of the three calls it halal, the stock stays out of List 2 —
+                  and if none has a verdict for it yet, it is badged CHECK, never halal, until one of them
+                  checks it.
+                </p>
+              </CollapsibleText>
             </section>
           );
         })()}
@@ -935,13 +945,15 @@ function DetailSheet({
                 </li>
               ))}
             </ul>
-            <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim2)]">
-              Relative volume is today's volume against Webull's own average volume for the stock. Float is
-              checked against shares outstanding (Webull) — the float can never be larger, so under
-              10M outstanding guarantees the pillar. Pillars are checked for $2–$20 names past the gain
-              threshold that pass a halal rule — business-clean (List 1) or halal on MX, Musaffa or Zoya
-              (List 2); “Not checked” means this stock wasn't in that group on the last scan.
-            </p>
+            <CollapsibleText title="How the pillars are checked" className="mt-2">
+              <p className="text-[11px] leading-relaxed text-[var(--dim2)]">
+                Relative volume is today's volume against Webull's own average volume for the stock. Float is
+                checked against shares outstanding (Webull) — the float can never be larger, so under
+                10M outstanding guarantees the pillar. Pillars are checked for $2–$20 names past the gain
+                threshold that pass a halal rule — business-clean (List 1) or halal on MX, Musaffa or Zoya
+                (List 2); “Not checked” means this stock wasn't in that group on the last scan.
+              </p>
+            </CollapsibleText>
           </section>
         )}
 
@@ -974,9 +986,6 @@ function DetailSheet({
           >
             Webull <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
           </a>
-          <p className="text-[12px] leading-relaxed text-[var(--dim)]">
-            Opens this stock on the Webull website, where you can log in to your account and buy and sell.
-          </p>
           {/* WEBULL DESKTOP — directly under the Webull button, at
               the user's direction. It used to link to
               https://app.webull.com/stocks/<TICKER>, but that
@@ -998,11 +1007,6 @@ function DetailSheet({
           >
             Webull Desktop <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
           </a>
-          <p className="text-[12px] leading-relaxed text-[var(--dim)]">
-            Opens this stock's own page on Webull, where you can log in to your account. (Webull's web
-            trading platform has no per-stock link — it always opens on its general stocks page, so this
-            goes to the stock's page instead.)
-          </p>
           {/* OPEN IN WEBULL APP — directly under the Webull Desktop
               button, at the user's direction (Dec 4: "add a direct
               link where I can ... take me to Webull app to ... the
@@ -1030,10 +1034,21 @@ function DetailSheet({
           >
             Open in Webull App <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
           </a>
-          <p className="text-[12px] leading-relaxed text-[var(--dim)]">
-            Opens this stock in the Webull app. If the app doesn't open, tap the Webull button above
-            instead.
-          </p>
+          {/* The three Webull buttons' explanations, behind one
+              chevron instead of three always-visible captions (user,
+              Dec 4: hide the extra text). The buttons themselves
+              are never hidden. */}
+          <CollapsibleText title="About the Webull buttons" className="mt-1">
+            <p className="text-[12px] leading-relaxed text-[var(--dim)]">
+              <strong className="text-[var(--text)]">Webull</strong> opens this stock on the Webull website,
+              where you can log in to your account and buy and sell.{" "}
+              <strong className="text-[var(--text)]">Webull Desktop</strong> opens this stock's own page on
+              Webull — the web trading platform has no per-stock link, it always opens on its general stocks
+              page, so this goes to the stock's page instead.{" "}
+              <strong className="text-[var(--text)]">Open in Webull App</strong> opens this stock in the
+              Webull app — if the app doesn't open, tap the Webull button above instead.
+            </p>
+          </CollapsibleText>
           {/* Copy-ticker fallback: search the ticker in Webull
               yourself if the web page doesn't load. */}
           <div className="rounded-2xl bg-[var(--surface2)] px-4 py-3 text-[13px] leading-relaxed text-[var(--dim)] ring-1 ring-inset ring-white/5">
@@ -1063,11 +1078,13 @@ function DetailSheet({
             </a>
           )}
         </div>
-        <p className="mt-4 text-center text-[11px] text-[var(--dim)]">
-          Open the Webull website to buy and sell this stock.
-          You always place the trade yourself. Prices can move fast —
-          confirm the price there before you buy.
-        </p>
+        <CollapsibleText title="Before you trade" align="center" className="mt-4">
+          <p className="text-center text-[11px] leading-relaxed text-[var(--dim)]">
+            Open the Webull website to buy and sell this stock.
+            You always place the trade yourself. Prices can move fast —
+            confirm the price there before you buy.
+          </p>
+        </CollapsibleText>
       </div>
     </div>
   );
@@ -1139,6 +1156,28 @@ export function App() {
       // Storage unavailable — the switch still works.
     }
   }, [list2View]);
+  // Phone / Laptop view switch (user, Dec 4: on his laptop the
+  // dashboard still looks like a phone layout — he wants a switch
+  // for a proper full-screen desktop look). Phone = the current
+  // narrow mobile layout, exactly as it is now. Laptop = a wide
+  // full-screen desktop layout (see the main container below and
+  // the .view-laptop rules in theme.css). Remembered per device,
+  // so the laptop stays on Laptop and the phone stays on Phone.
+  const [viewMode, setViewMode] = useState<"phone" | "laptop">(() => {
+    try {
+      return window.localStorage.getItem("halal-view-mode") === "laptop" ? "laptop" : "phone";
+    } catch {
+      return "phone";
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("halal-view-mode", viewMode);
+    } catch {
+      // Storage unavailable — the switch still works.
+    }
+  }, [viewMode]);
+  const isLaptop = viewMode === "laptop";
   const isList2 = listMode === "list2";
   // The active list's inside view: "pillars" shows that list's own
   // 5 Pillars (its own halal rule + all five pillars).
@@ -1297,10 +1336,10 @@ export function App() {
   const liveBackedOff = !!data?.liveBackedOff;
 
   return (
-    <div className="relative min-h-screen text-[var(--text)]">
+    <div className={`relative min-h-screen text-[var(--text)]${isLaptop ? " view-laptop" : ""}`}>
       <div className="scene" aria-hidden />
       <div className="safe-area-top" aria-hidden />
-      <main className="relative mx-auto w-full max-w-2xl px-4 pb-12">
+      <main className={`relative mx-auto w-full pb-12 ${isLaptop ? "max-w-7xl px-6" : "max-w-2xl px-4"}`}>
         {/* Header */}
         <header className="pt-5">
           <div className="flex items-start justify-between gap-3">
@@ -1377,6 +1416,38 @@ export function App() {
             )}
           </div>
         </header>
+
+        {/* Phone / Laptop view switch — sits in the header area,
+            right above the List 1 / List 2 tabs. Phone keeps the
+            current narrow mobile layout; Laptop switches the whole
+            page to a wide full-screen desktop layout. */}
+        <div className="mt-4 flex items-center justify-end gap-2" role="group" aria-label="Choose phone or laptop view">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--dim2)]">View</span>
+          {(["phone", "laptop"] as const).map((v) => {
+            const active = viewMode === v;
+            return (
+              <button
+                key={v}
+                type="button"
+                aria-pressed={active}
+                aria-label={`Switch to ${v === "phone" ? "Phone" : "Laptop"} view`}
+                onClick={() => setViewMode(v)}
+                className="rounded-full px-3.5 py-1.5 text-xs font-extrabold"
+                style={
+                  active
+                    ? {
+                        background: "linear-gradient(180deg, rgba(18,214,154,0.22), rgba(0,192,135,0.10))",
+                        color: "var(--accent)",
+                        boxShadow: "inset 0 0 0 1.5px rgba(0,214,150,0.55), 0 4px 12px rgba(0,0,0,0.35)",
+                      }
+                    : { color: "var(--dim)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.06)" }
+                }
+              >
+                {v === "phone" ? "Phone" : "Laptop"}
+              </button>
+            );
+          })}
+        </div>
 
         {/* The list switch: two lists side by side, one tap apart.
             List 1 = Webull Top Gainers, business clean only, no
@@ -1808,13 +1879,15 @@ export function App() {
                 ) : (
                   <>
                     <p className="font-bold">No stock passes all 5 pillars right now</p>
-                    <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-                      Nothing in the latest scan is{" "}
-                      {isList2 ? "halal on MX, Musaffa or Zoya" : "business-clean"} with a $2–$20 price, a{" "}
-                      {data.gainThreshold === 2 ? "2%+ pre-market gain" : "10%+ gain"}, 5× relative volume, a
-                      float under 10M and a headline from the last 4 hours — all at once. That's normal: the
-                      pillars are strict on purpose. The list fills in by itself as movers qualify.
-                    </p>
+                    <CollapsibleText title="Why is this list empty?" align="center" className="mt-1">
+                      <p className="text-center text-sm leading-relaxed text-[var(--dim)]">
+                        Nothing in the latest scan is{" "}
+                        {isList2 ? "halal on MX, Musaffa or Zoya" : "business-clean"} with a $2–$20 price, a{" "}
+                        {data.gainThreshold === 2 ? "2%+ pre-market gain" : "10%+ gain"}, 5× relative volume, a
+                        float under 10M and a headline from the last 4 hours — all at once. That's normal: the
+                        pillars are strict on purpose. The list fills in by itself as movers qualify.
+                      </p>
+                    </CollapsibleText>
                   </>
                 )}
               </div>
@@ -1871,28 +1944,30 @@ export function App() {
             </button>
             {showFiltered && (
               <>
-                <p className="mt-2 px-1 text-[13px] text-[var(--dim)]">
-                  {isList2 ? (
-                    <>
-                      These were on Webull's Top Gainers (all prices — no limit) but they're out of List 2 — only stocks
-                      halal on at least one of Muslim Xchange, Musaffa or Zoya are in the list above. A name
-                      lands here because at least one of the three says it is NOT halal and none of them
-                      calls it halal, or because none of the three has a verdict for it yet (CHECK
-                      SOURCES) — every one shows the per-source verdicts, so you can see exactly why. A
-                      source's verdict can't be overridden here: each verdict is that checker's own, read
-                      from its page during the scan, and a stock none of them calls halal is never shown
-                      as halal. The checks re-run every scan, so a name moves into the list above by itself
-                      as soon as one of the three calls it halal.
-                    </>
-                  ) : (
-                    <>
-                      These were on Webull's Top Gainers — at any price, List 1 has no price limit — but
-                      their business is haram under your rule, so they're kept out of the list above. Every
-                      one shows why. If the screen got one wrong — say a video-game company flagged for
-                      “Gaming” — tap <strong>Mark clean</strong> and it comes back for good.
-                    </>
-                  )}
-                </p>
+                <CollapsibleText title="Why these are filtered out" className="mt-2 px-1">
+                  <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+                    {isList2 ? (
+                      <>
+                        These were on Webull's Top Gainers (all prices — no limit) but they're out of List 2 — only stocks
+                        halal on at least one of Muslim Xchange, Musaffa or Zoya are in the list above. A name
+                        lands here because at least one of the three says it is NOT halal and none of them
+                        calls it halal, or because none of the three has a verdict for it yet (CHECK
+                        SOURCES) — every one shows the per-source verdicts, so you can see exactly why. A
+                        source's verdict can't be overridden here: each verdict is that checker's own, read
+                        from its page during the scan, and a stock none of them calls halal is never shown
+                        as halal. The checks re-run every scan, so a name moves into the list above by itself
+                        as soon as one of the three calls it halal.
+                      </>
+                    ) : (
+                      <>
+                        These were on Webull's Top Gainers — at any price, List 1 has no price limit — but
+                        their business is haram under your rule, so they're kept out of the list above. Every
+                        one shows why. If the screen got one wrong — say a video-game company flagged for
+                        “Gaming” — tap <strong>Mark clean</strong> and it comes back for good.
+                      </>
+                    )}
+                  </p>
+                </CollapsibleText>
                 <div className="card-3d mt-2 overflow-hidden">
                   {filteredList.map((r, i) => (
                     <FilteredRow
