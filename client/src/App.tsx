@@ -642,10 +642,17 @@ function DetailSheet({
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70" role="dialog" aria-modal="true" aria-label={`${ticker} details`}>
       {/* Backdrop: dim only, NO backdrop-blur. Dec 4: the blur plus the
-          chart's canvas turned the whole iPhone screen black when a
-          ticker was tapped (known iOS backdrop-filter compositing bug);
-          removing the blur keeps the dim and fixes the black screen. */}
-      <div className="sheet-3d max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-[26px] p-5 pb-8">
+          chart's canvas was the first suspect for the iPhone screen
+          going black when a ticker was tapped — but the blackout
+          came back after the blur was removed, so the blur was not
+          the (only) cause. The sheet panel and the chart wrapper
+          now get their own compositing layers (translateZ(0) +
+          will-change + isolation) to isolate the canvas from the
+          page's ~1s repaint churn — see ChartPanel. */}
+      <div
+        className="sheet-3d max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-[26px] p-5 pb-8"
+        style={{ transform: "translateZ(0)", willChange: "transform", isolation: "isolate" }}
+      >
         <div className="mx-auto mb-4 h-1.5 w-11 rounded-full bg-[var(--surface3)] shadow-inner" aria-hidden />
         <div className="mb-1 flex items-start justify-between gap-3">
           <div className="flex items-start gap-3">
@@ -1188,10 +1195,40 @@ export function App() {
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["dashboard"] });
 
+  // Background Refresh state (Dec 4): the server answers a manual
+  // Refresh in ~1s and runs the scan in the background, so the
+  // button must not spin until the mutation returns — it spins
+  // until the new scan actually LANDS (scanAsOf newer than the
+  // baseline recorded at tap time, picked up by the ~1s liveTick).
+  // A failed mutation (couldn't even start the scan) still shows
+  // the "Refresh failed" banner; a background scan that is still
+  // running never shows it. Safety timeout: never spin past 90s.
+  const [scanning, setScanning] = useState(false);
+  const [scanBaseline, setScanBaseline] = useState<string | null>(null);
+
   const refresh = useMutation({
     mutationFn: () => api.refreshScan({ source: "manual" }),
-    onSuccess: invalidate,
+    onSuccess: (data) => {
+      if (data.started) {
+        setScanBaseline(data.asOf);
+        setScanning(true);
+      }
+      invalidate();
+    },
   });
+
+  useEffect(() => {
+    if (!scanning) return;
+    const cur = dash.data?.scanAsOf;
+    if (cur && (!scanBaseline || cur > scanBaseline)) {
+      setScanning(false);
+      invalidate();
+      return;
+    }
+    const t = window.setTimeout(() => setScanning(false), 90_000);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scanning, scanBaseline, dash.data?.scanAsOf]);
   // Instant scan on open (user, Dec 2: "I want the scan to be instant,
   // no delay at all"): the stored snapshot renders immediately, and a
   // fresh scan fires in the background the moment the dashboard opens
@@ -1199,6 +1236,9 @@ export function App() {
   // dashboard query invalidates and the fresh rows swap in. A failed
   // background scan is silent: the page keeps the last good snapshot
   // with its real "Updated" time.
+  // Dec 4: skip the kick when the stored scan is already fresh
+  // (<2 min old) — every open used to fire a full scan (~200 D1
+  // row-writes), which helped exhaust the free daily write limit.
   const kickScan = useMutation({
     mutationFn: () => api.refreshScan({ source: "manual" }),
     onSuccess: invalidate,
@@ -1207,9 +1247,13 @@ export function App() {
   const kickedRef = useRef(false);
   useEffect(() => {
     if (kickedRef.current) return;
+    if (dash.isPending) return;
+    const asOf = dash.data?.scanAsOf ? Date.parse(dash.data.scanAsOf) : NaN;
+    if (Number.isFinite(asOf) && Date.now() - asOf < 120_000) return;
     kickedRef.current = true;
     kickScan.mutate();
-  }, [kickScan]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dash.isPending, dash.data?.scanAsOf, kickScan]);
 
   // LIVE polling — Webull-style (user, Dec 2: "It doesn't scan
   // instantly like in Webull — I want it same"; then "make it more
@@ -1357,12 +1401,12 @@ export function App() {
               type="button"
               aria-label="Refresh scan now"
               onClick={() => refresh.mutate()}
-              disabled={refresh.isPending}
+              disabled={refresh.isPending || scanning}
               className="btn-3d mt-1 inline-flex shrink-0 items-center gap-1.5 rounded-full px-4 text-sm font-bold"
-              style={{ opacity: refresh.isPending ? 0.65 : 1 }}
+              style={{ opacity: refresh.isPending || scanning ? 0.65 : 1 }}
             >
-              <RefreshCw size={15} strokeWidth={2.75} className={refresh.isPending ? "animate-spin" : ""} aria-hidden />
-              {refresh.isPending ? "Scanning…" : "Refresh"}
+              <RefreshCw size={15} strokeWidth={2.75} className={refresh.isPending || scanning ? "animate-spin" : ""} aria-hidden />
+              {refresh.isPending || scanning ? "Scanning…" : "Refresh"}
             </button>
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[13px]">
