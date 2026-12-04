@@ -1,7 +1,8 @@
-// Bundles worker/src/server.ts to build-test/server.mjs with esbuild
+// Bundles worker/src/server.ts to build-test/server.mjs and
+// client/src/indicators.ts to build-test/indicators.mjs with esbuild
 // (no type-checking — `npm run typecheck` covers that) so node --test
-// can import the pure screening functions. The Worker itself is
-// never run from this build — wrangler builds it.
+// can import the pure screening and indicator functions. The Worker
+// itself is never run from this build — wrangler builds it.
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -11,4 +12,8 @@ execSync(
   "npx esbuild worker/src/server.ts --bundle --platform=node --format=esm --outfile=build-test/server.mjs --log-level=warning",
   { cwd: root, stdio: "inherit" },
 );
-execSync("node --test tests/screening.test.ts", { cwd: root, stdio: "inherit" });
+execSync(
+  "npx esbuild client/src/indicators.ts --bundle --platform=node --format=esm --outfile=build-test/indicators.mjs --log-level=warning",
+  { cwd: root, stdio: "inherit" },
+);
+execSync("node --test tests/screening.test.ts tests/indicators.test.ts", { cwd: root, stdio: "inherit" });
