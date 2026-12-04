@@ -1672,6 +1672,265 @@ async function fetchWebullDetail(ticker: string): Promise<{
   }
 }
 
+// ---------- Webull chart candles (detail-sheet chart, Dec 4) ----------
+// Free, no key: Webull's own public chart endpoint — the same free
+// quotes-gw source the ranking and quote calls already use.
+//   GET https://quotes-gw.webullfintech.com/api/quote/charts/query
+//       ?tickerIds=<tickerId>&type=<type>&count=<n>
+// NOTE the parameter is `tickerIds` (plural) — `tickerId` singular
+// returns 417 "ID cannot be empty". Response is a JSON array; the
+// first element's .data is an array of strings, one per candle:
+//   "timestamp,open,close,high,low,?,volume,?"   (8 comma fields)
+// Field order is time, open, CLOSE, high, low — verified live Dec 4:
+// a 1m candle "…,2.490,2.540,2.540,2.490,…" reads open 2.490 /
+// close 2.540 / high 2.540 / low 2.490, the only consistent reading
+// (the other order would put low above open). Timestamps are unix
+// SECONDS. Volume is field index 6.
+// Supported base types (verified live Dec 4): m1, m5, s5, s15.
+// NOT supported (417 "query type error"): s10, s30, s60 — so 10s
+// is built by merging consecutive pairs of s5 candles and 30s by
+// merging pairs of s15 candles (open=first.open, close=last.close,
+// high=max, low=min, volume=sum).
+//
+// HISTORY LIMIT (verified live Dec 4 — this matters): the intraday
+// endpoint returns ONLY the latest forming candle per request, even
+// for AAPL with count=1200 — no history, whatever the params
+// (timestamp picks one single candle; direction changes nothing;
+// m60 same). Only the daily type (d1) returns full history. So the
+// intraday chart is NOT seeded with history from Webull: the client
+// builds candles live from the dashboard's own ~1s price ticks (see
+// ChartPanel), seeded with Webull's latest forming candle below.
+// For 1m/5m the seed history comes from Yahoo Finance's free public
+// chart API instead (no key — see fetchYahooMinuteCandles), which
+// returns today's full 1m candles; 5m is aggregated from those.
+// Pre-market/after-hours: whatever the source returns is passed
+// through; no candles are ever invented.
+
+export interface ChartCandle {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export const CHART_TIMEFRAMES = ["10s", "15s", "30s", "1m", "5m"] as const;
+export type ChartTimeframe = (typeof CHART_TIMEFRAMES)[number];
+
+const CHART_BASE_TYPE: Record<ChartTimeframe, string> = {
+  "10s": "s5",
+  "15s": "s15",
+  "30s": "s15",
+  "1m": "m1",
+  "5m": "m5",
+};
+const CHART_MERGE_PAIRS: Record<ChartTimeframe, boolean> = {
+  "10s": true,
+  "15s": false,
+  "30s": true,
+  "1m": false,
+  "5m": false,
+};
+
+const WEBULL_CHART_URL = "https://quotes-gw.webullfintech.com/api/quote/charts/query";
+const CHART_CACHE_TTL_MS = 5_000;
+const chartCache = new Map<string, { at: number; candles: ChartCandle[] }>();
+
+/** Parse Webull's chart .data strings into ascending candles. Pure — unit-tested. */
+export function parseWebullChartData(data: unknown): ChartCandle[] {
+  if (!Array.isArray(data)) return [];
+  const candles: ChartCandle[] = [];
+  for (const item of data) {
+    const rows = (item as { data?: unknown } | null)?.data;
+    if (!Array.isArray(rows)) continue;
+    for (const row of rows) {
+      if (typeof row !== "string") continue;
+      const f = row.split(",");
+      if (f.length < 7) continue;
+      const time = Number(f[0]);
+      const open = Number(f[1]);
+      const close = Number(f[2]);
+      const high = Number(f[3]);
+      const low = Number(f[4]);
+      const volume = Number(f[6]);
+      if (![time, open, close, high, low].every(Number.isFinite)) continue;
+      if (time <= 0 || open <= 0 || close <= 0 || high <= 0 || low <= 0) continue;
+      candles.push({
+        time,
+        open,
+        high,
+        low,
+        close,
+        volume: Number.isFinite(volume) && volume > 0 ? volume : 0,
+      });
+    }
+  }
+  candles.sort((a, b) => a.time - b.time);
+  // Dedupe by time (keep the last — the freshest).
+  const out: ChartCandle[] = [];
+  for (const c of candles) {
+    const last = out[out.length - 1];
+    if (last && last.time === c.time) out[out.length - 1] = c;
+    else out.push(c);
+  }
+  return out;
+}
+
+/** Merge consecutive candle pairs into one (10s from s5, 30s from s15). Pure — unit-tested. */
+export function mergeCandlePairs(candles: ChartCandle[]): ChartCandle[] {
+  const out: ChartCandle[] = [];
+  for (let i = 0; i < candles.length; i += 2) {
+    const a = candles[i];
+    if (!a) break;
+    const b = candles[i + 1];
+    if (!b) {
+      out.push(a);
+      break;
+    }
+    out.push({
+      time: a.time,
+      open: a.open,
+      close: b.close,
+      high: Math.max(a.high, b.high),
+      low: Math.min(a.low, b.low),
+      volume: a.volume + b.volume,
+    });
+  }
+  return out;
+}
+
+async function fetchWebullTickerId(ticker: string): Promise<number | null> {
+  try {
+    const s = await fetch(
+      `https://quotes-gw.webullfintech.com/api/search/pc/tickers?keyword=${encodeURIComponent(ticker)}&pageIndex=1&pageSize=5`,
+      { headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" }, signal: AbortSignal.timeout(10_000) },
+    );
+    if (!s.ok) return null;
+    const sj = (await s.json()) as { data?: { tickerId?: number; symbol?: string }[] };
+    const hit = (sj.data ?? []).find((d) => (d.symbol ?? "").toUpperCase() === ticker) ?? sj.data?.[0];
+    return hit?.tickerId ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWebullChart(ticker: string, timeframe: ChartTimeframe): Promise<ChartCandle[]> {
+  const key = `${ticker}:${timeframe}`;
+  const cached = chartCache.get(key);
+  if (cached && Date.now() - cached.at < CHART_CACHE_TTL_MS) return cached.candles;
+  try {
+    const tickerId = await fetchWebullTickerId(ticker);
+    if (!tickerId) return [];
+    const res = await fetch(
+      `${WEBULL_CHART_URL}?tickerIds=${tickerId}&type=${CHART_BASE_TYPE[timeframe]}&count=120`,
+      { headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" }, signal: AbortSignal.timeout(10_000) },
+    );
+    if (!res.ok) return [];
+    const json = (await res.json()) as unknown;
+    let candles = parseWebullChartData(json);
+    if (CHART_MERGE_PAIRS[timeframe]) candles = mergeCandlePairs(candles);
+    chartCache.set(key, { at: Date.now(), candles });
+    return candles;
+  } catch {
+    // A chart failure must never take down the detail sheet: the
+    // client shows "No chart data yet" and retries on its next tick.
+    return [];
+  }
+}
+
+// ---------- Yahoo Finance 1m history (detail-sheet chart seed, Dec 4) ----------
+// Free public chart API, no key: today's 1m candles (pre-market
+// included) for the 1m/5m timeframes, because Webull's intraday
+// endpoint returns only the latest candle (see above). Tried live
+// Dec 4: query1 returns ~375 candles for AAPL on a trading day.
+// Falls back to query2 on failure; any failure returns [] — the
+// client then builds candles live from ticks only.
+
+const yahooCache = new Map<string, { at: number; candles: ChartCandle[] }>();
+const YAHOO_CACHE_TTL_MS = 10_000;
+
+/** Parse Yahoo's v8 chart JSON into ascending 1m candles. Pure — unit-tested. */
+export function parseYahooChartData(json: unknown): ChartCandle[] {
+  const result = (json as { chart?: { result?: unknown } } | null)?.chart?.result;
+  const first = Array.isArray(result) ? result[0] : undefined;
+  const timestamps = (first as { timestamp?: unknown } | undefined)?.timestamp;
+  const quote = (first as { indicators?: { quote?: unknown } } | undefined)?.indicators?.quote;
+  const q0 = Array.isArray(quote) ? quote[0] : undefined;
+  if (!Array.isArray(timestamps) || !q0 || typeof q0 !== "object") return [];
+  const rec = q0 as Record<string, unknown>;
+  const opens = Array.isArray(rec.open) ? (rec.open as unknown[]) : [];
+  const highs = Array.isArray(rec.high) ? (rec.high as unknown[]) : [];
+  const lows = Array.isArray(rec.low) ? (rec.low as unknown[]) : [];
+  const closes = Array.isArray(rec.close) ? (rec.close as unknown[]) : [];
+  const volumes = Array.isArray(rec.volume) ? (rec.volume as unknown[]) : [];
+  const candles: ChartCandle[] = [];
+  for (let i = 0; i < timestamps.length; i++) {
+    const time = Number(timestamps[i]);
+    const open = Number(opens[i]);
+    const high = Number(highs[i]);
+    const low = Number(lows[i]);
+    const close = Number(closes[i]);
+    const volume = Number(volumes[i]);
+    // Minutes with no trades come back null — skip them, never invent.
+    if (![time, open, high, low, close].every(Number.isFinite)) continue;
+    if (time <= 0 || open <= 0 || close <= 0 || high <= 0 || low <= 0) continue;
+    candles.push({
+      time,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) && volume > 0 ? volume : 0,
+    });
+  }
+  candles.sort((a, b) => a.time - b.time);
+  return candles;
+}
+
+async function fetchYahooMinuteCandles(ticker: string): Promise<ChartCandle[]> {
+  const cached = yahooCache.get(ticker);
+  if (cached && Date.now() - cached.at < YAHOO_CACHE_TTL_MS) return cached.candles;
+  const url = (host: string) =>
+    `https://${host}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1m&range=1d&includePrePost=true`;
+  for (const host of ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]) {
+    try {
+      const res = await fetch(url(host), {
+        headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as unknown;
+      const candles = parseYahooChartData(json);
+      if (candles.length > 0) {
+        yahooCache.set(ticker, { at: Date.now(), candles });
+        return candles;
+      }
+    } catch {
+      // Try the next host.
+    }
+  }
+  return [];
+}
+
+/** Aggregate 1m candles into wider buckets (5m = 300s). Pure — unit-tested. */
+export function aggregateCandles(candles: ChartCandle[], seconds: number): ChartCandle[] {
+  const out: ChartCandle[] = [];
+  for (const c of candles) {
+    const bucket = Math.floor(c.time / seconds) * seconds;
+    const last = out[out.length - 1];
+    if (last && last.time === bucket) {
+      last.close = c.close;
+      last.high = Math.max(last.high, c.high);
+      last.low = Math.min(last.low, c.low);
+      last.volume += c.volume;
+    } else {
+      out.push({ time: bucket, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume });
+    }
+  }
+  return out;
+}
+
 // ---------- actions ----------
 
 // Plain action table (replaces the Muse defineAction() wrapper).
@@ -2141,6 +2400,46 @@ export const Actions: Record<string, ActionDef> = {
         asOf: inst.asOf,
         webullUrl,
         ...bizOut,
+      };
+    },
+  }),
+
+  getChart: ({
+    description:
+      "Candlestick history for the detail-sheet chart — free, no key. 1m/5m: today's full 1m history from Yahoo Finance's free public chart API (5m aggregated from it), because Webull's intraday endpoint returns only the latest candle (verified Dec 4). 10s/15s/30s: Webull's public chart endpoint (10s = merged pairs of 5s candles, 30s = merged pairs of 15s). The client builds further candles live from the ~1s price ticks while the sheet is open. A read, not a mutation — no API_TOKEN gate. Never throws: on any failure it returns an empty candle list so the sheet keeps working.",
+    request: z.object({
+      ticker: z.string().trim().min(1).max(6),
+      timeframe: z.enum(["10s", "15s", "30s", "1m", "5m"]),
+    }),
+    response: z.object({
+      ticker: z.string(),
+      timeframe: z.enum(["10s", "15s", "30s", "1m", "5m"]),
+      candles: z.array(
+        z.object({
+          time: z.number(),
+          open: z.number(),
+          high: z.number(),
+          low: z.number(),
+          close: z.number(),
+          volume: z.number(),
+        }),
+      ),
+      asOf: z.string().nullable(),
+    }),
+    async handler(_ctx, args) {
+      const ticker = args.ticker.toUpperCase();
+      let candles: ChartCandle[];
+      if (args.timeframe === "1m" || args.timeframe === "5m") {
+        const m1 = await fetchYahooMinuteCandles(ticker);
+        candles = args.timeframe === "5m" ? aggregateCandles(m1, 300) : m1;
+      } else {
+        candles = await fetchWebullChart(ticker, args.timeframe);
+      }
+      return {
+        ticker,
+        timeframe: args.timeframe,
+        candles,
+        asOf: candles.length > 0 ? new Date().toISOString() : null,
       };
     },
   }),
