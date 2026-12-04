@@ -21,7 +21,7 @@ import {
   TrendingUp,
   X,
 } from "lucide-react";
-import { api, type ApiResponse } from "./api";
+import { api, webullApi, type WebullOrderPlaced, type WebullOrderPreview, type ApiResponse } from "./api";
 
 type Dash = ApiResponse<typeof api, "getDashboard">;
 type Row = Dash["marketGainers"][number];
@@ -547,6 +547,364 @@ function CollapsibleText({
   );
 }
 
+// ---------- Webull trade panel (official OpenAPI, worker/src/webull.ts) ----------
+// Manual orders only: nothing here places an order by itself. The user
+// picks side / type / price / quantity / time-in-force, taps "Preview
+// order", checks the preview, then taps "Confirm & place order" — that
+// second tap is the only thing that calls order/place (confirm: true).
+// Default environment is sandbox (paper): the panel shows a PAPER
+// badge, and a LIVE badge only when WEBULL_ENV=production is set on
+// the Worker. No key, secret, token or account id ever reaches this
+// code — /api/webull/status carries booleans only, account ids are
+// masked server-side. Orders run in extended hours (pre-market +
+// after-hours) because this user trades pre-market movers.
+function WebullTradePanel({ ticker, price }: { ticker: string; price: number | undefined }) {
+  const status = useQuery({
+    queryKey: ["webull-status"],
+    queryFn: () => webullApi.status(),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const connected = Boolean(status.data?.configured && !status.data.needsVerification);
+  const account = useQuery({
+    queryKey: ["webull-account"],
+    queryFn: () => webullApi.account(),
+    enabled: connected,
+    retry: false,
+  });
+  const positions = useQuery({
+    queryKey: ["webull-positions"],
+    queryFn: () => webullApi.positions(),
+    enabled: connected,
+    retry: false,
+  });
+
+  const [side, setSide] = useState<"BUY" | "SELL">("BUY");
+  const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("LIMIT");
+  const [limitPrice, setLimitPrice] = useState("");
+  const [qty, setQty] = useState("10");
+  const [tif, setTif] = useState<"DAY" | "GTC">("DAY");
+  const [phase, setPhase] = useState<"form" | "preview" | "placed">("form");
+  const [preview, setPreview] = useState<WebullOrderPreview | null>(null);
+  const [placed, setPlaced] = useState<WebullOrderPlaced | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Fresh ticket for each ticker (the sheet is reused across tickers).
+  useEffect(() => {
+    setPhase("form");
+    setPreview(null);
+    setPlaced(null);
+    setErr(null);
+    setLimitPrice("");
+    setQty("10");
+    setSide("BUY");
+    setOrderType("LIMIT");
+    setTif("DAY");
+  }, [ticker]);
+
+  const qtyNum = Number(qty);
+  const limitNum = limitPrice === "" ? price : Number(limitPrice);
+  const unitPrice = orderType === "LIMIT" ? limitNum : price;
+  const estCost = unitPrice != null && Number.isFinite(qtyNum) && qtyNum > 0 ? unitPrice * qtyNum : null;
+  const formValid =
+    Number.isFinite(qtyNum) && qtyNum > 0 && (orderType !== "LIMIT" || (limitNum != null && limitNum > 0));
+  const myPosition = positions.data?.positions.find((p) => p.symbol === ticker);
+  const balance = account.data?.balance;
+
+  const orderArgs = {
+    symbol: ticker,
+    side,
+    orderType,
+    limitPrice: orderType === "LIMIT" ? limitNum : undefined,
+    quantity: qtyNum,
+    timeInForce: tif,
+    price,
+  };
+
+  const doPreview = async () => {
+    if (!formValid || busy) return;
+    setErr(null);
+    setBusy(true);
+    try {
+      const out = await webullApi.orderPreview(orderArgs);
+      setPreview(out);
+      setPhase("preview");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Preview failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const doPlace = async () => {
+    if (busy) return;
+    setErr(null);
+    setBusy(true);
+    try {
+      const out = await webullApi.orderPlace({ ...orderArgs, confirm: true });
+      setPlaced(out);
+      setPhase("placed");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Order failed.");
+      setPhase("form");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const seg = (active: boolean) =>
+    `flex-1 rounded-full py-2 text-sm font-bold ${active ? "text-[var(--accent-text)]" : "text-[var(--dim)]"}`;
+
+  return (
+    <section className="mt-6 rounded-2xl bg-[var(--surface2)] p-4 ring-1 ring-inset ring-white/5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-[15px] font-extrabold">Trade on Webull</h3>
+        {status.data?.configured && (
+          <span
+            className="rounded-md px-2 py-0.5 text-[11px] font-extrabold tracking-wide"
+            style={{
+              background: status.data.environment === "production" ? "rgba(255,92,92,0.18)" : "rgba(18,214,154,0.16)",
+              color: status.data.environment === "production" ? "var(--loss)" : "var(--gain)",
+            }}
+          >
+            {status.data.environment === "production" ? "LIVE — real money" : "PAPER (sandbox) — simulated"}
+          </span>
+        )}
+      </div>
+
+      {status.isPending ? (
+        <p className="mt-3 text-sm text-[var(--dim)]">Checking Webull connection…</p>
+      ) : status.isError ? (
+        <div className="mt-3">
+          <p className="text-sm" style={{ color: "var(--loss)" }}>
+            Couldn't check the Webull connection. {status.error instanceof Error ? status.error.message : ""}
+          </p>
+          <button
+            type="button"
+            onClick={() => void status.refetch()}
+            className="mt-2 rounded-full border border-[var(--accent)]/50 px-3 py-1 text-xs font-bold text-[var(--accent)]"
+          >
+            Check again
+          </button>
+        </div>
+      ) : !status.data?.configured ? (
+        <div className="mt-3 text-[13px] leading-relaxed text-[var(--dim)]">
+          <p className="font-bold text-[var(--text)]">Webull trading isn't connected yet.</p>
+          <ol className="mt-2 list-decimal space-y-1 pl-5">
+            <li>In Webull: Developer Console → OpenAPI Management → apply for API access. Paper (sandbox) is approved in minutes; production takes 1–2 business days.</li>
+            <li>Generate your App Key + App Secret (shown once — copy them straight into the secret store).</li>
+            <li>
+              Set them as Worker secrets, then redeploy:{" "}
+              <span className="num text-[var(--text)]">wrangler secret put WEBULL_APP_KEY</span> and{" "}
+              <span className="num text-[var(--text)]">wrangler secret put WEBULL_APP_SECRET</span>.
+            </li>
+          </ol>
+          <p className="mt-2 text-xs">Never put the keys in the dashboard, in chat, or in GitHub — Worker secrets only.</p>
+        </div>
+      ) : status.data.needsVerification ? (
+        <div className="mt-3 text-[13px] leading-relaxed text-[var(--dim)]">
+          <p className="font-bold text-[var(--text)]">A Webull token is waiting for your approval.</p>
+          <ol className="mt-2 list-decimal space-y-1 pl-5">
+            <li>Open the Webull App → Menu → Messages → OpenAPI Notifications.</li>
+            <li>Tap the latest message, then Check Now → Authorize (you have 5 minutes).</li>
+            <li>Come back here and tap the button below.</li>
+          </ol>
+          <button
+            type="button"
+            onClick={() => void status.refetch()}
+            className="mt-3 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent-text)]"
+          >
+            I've verified — check again
+          </button>
+        </div>
+      ) : (
+        <>
+          {balance && (
+            <p className="num mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-[var(--dim)]">
+              <span>
+                Buying power: <strong className="text-[var(--text)]">{balance.buyingPower != null ? fmtPrice(balance.buyingPower) : "—"}</strong>
+              </span>
+              <span>
+                Cash: <strong className="text-[var(--text)]">{balance.cash != null ? fmtPrice(balance.cash) : "—"}</strong>
+              </span>
+              {account.data?.selectedAccountType && <span>Account: {account.data.selectedAccountType}</span>}
+            </p>
+          )}
+          {myPosition && (
+            <p className="num mt-1 text-[13px] text-[var(--dim)]">
+              You hold <strong className="text-[var(--text)]">{myPosition.quantity ?? "—"} shares</strong>
+              {myPosition.marketValue != null ? ` (${fmtPrice(myPosition.marketValue)})` : ""} of {ticker}.
+            </p>
+          )}
+
+          {phase === "placed" && placed ? (
+            <div className="mt-4 rounded-xl bg-[var(--halal-bg)] p-3 ring-1 ring-inset ring-[var(--accent)]/30">
+              <p className="flex items-center gap-1.5 text-sm font-bold" style={{ color: "var(--gain)" }}>
+                <Check size={16} strokeWidth={3} aria-hidden /> Order placed with Webull
+              </p>
+              <p className="num mt-1 text-[13px] text-[var(--dim)]">
+                {placed.orderId ? `Order ID: ${placed.orderId}` : `Client order ID: ${placed.clientOrderId}`} — check
+                it in the Webull app under Orders.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setPhase("form");
+                  setPlaced(null);
+                  setPreview(null);
+                }}
+                className="mt-3 rounded-full border border-[var(--accent)]/50 px-3 py-1 text-xs font-bold text-[var(--accent)]"
+              >
+                New order
+              </button>
+            </div>
+          ) : phase === "preview" && preview ? (
+            <div className="mt-4">
+              <p className="text-sm font-bold">Check this order before you send it:</p>
+              <dl className="num mt-2 space-y-1 text-[13px] text-[var(--dim)]">
+                <div className="flex justify-between"><dt>{side} {ticker}</dt><dd className="font-bold text-[var(--text)]">{qtyNum} shares</dd></div>
+                <div className="flex justify-between"><dt>Order type</dt><dd className="font-bold text-[var(--text)]">{orderType}{orderType === "LIMIT" && limitNum != null ? ` @ ${fmtPrice(limitNum)}` : ""}</dd></div>
+                <div className="flex justify-between"><dt>Time in force</dt><dd className="font-bold text-[var(--text)]">{tif}</dd></div>
+                <div className="flex justify-between"><dt>Estimated cost</dt><dd className="font-bold text-[var(--text)]">{preview.estimatedCost != null ? fmtPrice(preview.estimatedCost) : estCost != null ? fmtPrice(estCost) : "—"}</dd></div>
+                <div className="flex justify-between"><dt>Session</dt><dd className="font-bold text-[var(--text)]">Extended hours</dd></div>
+              </dl>
+              <CollapsibleText title="Preview details from Webull" className="mt-2">
+                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-[var(--surface)] p-3 text-[11px] leading-relaxed text-[var(--dim)]">
+                  {JSON.stringify(preview.preview, null, 2)}
+                </pre>
+              </CollapsibleText>
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPhase("form")}
+                  disabled={busy}
+                  className="flex-1 rounded-2xl bg-[var(--surface)] px-4 py-3 text-sm font-bold ring-1 ring-inset ring-white/10"
+                >
+                  Back to edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void doPlace()}
+                  disabled={busy}
+                  className="btn-3d flex-[2] rounded-2xl px-4 py-3 text-sm font-bold"
+                >
+                  {busy ? "Placing…" : "Confirm & place order"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="mt-4 flex flex-col gap-3">
+              <div>
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Side</p>
+                <div className="flex rounded-full bg-[var(--surface)] p-1 ring-1 ring-inset ring-white/5">
+                  {(["BUY", "SELL"] as const).map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => setSide(s)}
+                      aria-pressed={side === s}
+                      className={seg(side === s)}
+                      style={side === s ? { background: s === "BUY" ? "var(--gain)" : "var(--loss)", color: "#06110c" } : undefined}
+                    >
+                      {s === "BUY" ? "Buy" : "Sell"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Order type</p>
+                <div className="flex rounded-full bg-[var(--surface)] p-1 ring-1 ring-inset ring-white/5">
+                  {(["MARKET", "LIMIT"] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setOrderType(t)}
+                      aria-pressed={orderType === t}
+                      className={seg(orderType === t)}
+                      style={orderType === t ? { background: "var(--accent)", color: "var(--accent-text)" } : undefined}
+                    >
+                      {t === "MARKET" ? "Market" : "Limit"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex gap-3">
+                {orderType === "LIMIT" && (
+                  <label className="flex-1">
+                    <span className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Limit price ($)</span>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="0.01"
+                      value={limitPrice}
+                      placeholder={price != null ? price.toFixed(2) : "0.00"}
+                      onChange={(e) => setLimitPrice(e.target.value)}
+                      className="input-well w-full rounded-xl px-3 py-2.5 text-base font-bold"
+                    />
+                  </label>
+                )}
+                <label className="flex-1">
+                  <span className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Quantity</span>
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    min="0"
+                    step="1"
+                    value={qty}
+                    onChange={(e) => setQty(e.target.value)}
+                    className="input-well w-full rounded-xl px-3 py-2.5 text-base font-bold"
+                  />
+                </label>
+              </div>
+              <div>
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">Time in force</p>
+                <div className="flex rounded-full bg-[var(--surface)] p-1 ring-1 ring-inset ring-white/5">
+                  {(["DAY", "GTC"] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setTif(t)}
+                      aria-pressed={tif === t}
+                      className={seg(tif === t)}
+                      style={tif === t ? { background: "var(--accent)", color: "var(--accent-text)" } : undefined}
+                    >
+                      {t === "DAY" ? "Day" : "GTC"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="num text-[13px] text-[var(--dim)]">
+                Estimated cost: <strong className="text-[var(--text)]">{estCost != null ? fmtPrice(estCost) : "—"}</strong>
+                {orderType === "MARKET" ? " (at the current price — a market order can fill higher or lower)" : ""}
+              </p>
+              <button
+                type="button"
+                onClick={() => void doPreview()}
+                disabled={!formValid || busy}
+                className="btn-3d min-h-[52px] rounded-2xl px-4 text-base font-bold disabled:opacity-50"
+              >
+                {busy ? "Checking with Webull…" : "Preview order"}
+              </button>
+              <p className="text-center text-[11px] leading-relaxed text-[var(--dim)]">
+                You place the trade yourself — nothing is sent until you confirm on the next step. Orders run in
+                extended hours.
+              </p>
+            </div>
+          )}
+
+          {err && (
+            <p className="mt-3 rounded-xl bg-[var(--loss-bg)] p-3 text-[13px] leading-relaxed" style={{ color: "var(--loss)" }}>
+              {err}
+            </p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 function DetailSheet({
   ticker,
   row,
@@ -959,6 +1317,8 @@ function DetailSheet({
 
         <CrossCheck ticker={ticker} />
 
+        <WebullTradePanel ticker={ticker} price={d?.price ?? row?.price} />
+
         <div className="mt-6 flex flex-col gap-2">
           {/* WEBULL WEBSITE — the trade route: a plain https link to
               this stock's own page on the Webull website (its US
@@ -971,9 +1331,10 @@ function DetailSheet({
               tab, Dec 4): the first tap opens one Webull tab and
               later taps reuse that same already-logged-in tab
               instead of opening a fresh tab that asks to log in
-              again. Do not change it back to _blank. (The "Open in
-              Webull App" button below is the exception: it uses the
-              webull:// app scheme and must NOT target a named tab.) */}
+              again. Do not change it back to _blank. (The "Copy &
+              Open Webull App" button below is the exception: it is
+              a button, not a link — it copies the ticker and opens
+              webull://, and must NOT target a named tab.) */}
           <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--dim)]">
             Webull — trade this stock
           </p>
@@ -1007,33 +1368,30 @@ function DetailSheet({
           >
             Webull Desktop <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
           </a>
-          {/* OPEN IN WEBULL APP — directly under the Webull Desktop
-              button, at the user's direction (Dec 4: "add a direct
-              link where I can ... take me to Webull app to ... the
-              same taker that I click ... so I can trade as fast as
-              possible"). VERIFIED Dec 4 by the user on his iPhone
-              in Safari with a test page for EHGO: the webull://
-              scheme opens the Webull app to the stock — links 1-4
-              all worked (webull://, webull://quote/EHGO,
-              webull://stock/EHGO, webull://quote?symbol=EHGO).
-              Format used here is #2: webull://quote/<TICKER>.
-              webulltrade://quote/EHGO (test link 5) did NOT work —
-              never use it. The old Universal Link route was wrong:
-              webull.com's apple-app-site-association has NO
-              applinks, so https webull.com links always stay on
-              the website. A custom-scheme link must NOT target a
-              named browser tab, so this button has no target
-              attribute. No Webull account connection, OAuth or
-              API trading is involved, and no App Store, Shortcuts
-              or Chrome link is used. */}
-          <a
-            href={`webull://quote/${ticker}`}
-            rel="noreferrer"
-            aria-label="Open in Webull App"
+          {/* COPY & OPEN WEBULL APP — the 1-tap clipboard backup
+              (Dec 4). Copies the ticker, then opens the Webull app
+              with the plain webull:// scheme. CORRECTED Dec 4: the
+              earlier test showed webull:// opens the app but does
+              NOT navigate to a ticker — the first test only looked
+              like it worked because the app was already sitting on
+              EHGO. A second test (app left on AAPL, 8 formats
+              tried) confirmed no webull:// format switches the app
+              to a ticker. So this button copies the ticker for the
+              app's search and opens the app; it does not claim to
+              land on the stock. webulltrade:// never worked — never
+              use it. No App Store, Shortcuts or Chrome link. */}
+          <button
+            type="button"
+            onClick={async () => {
+              await copyTicker();
+              window.location.href = "webull://";
+            }}
+            aria-label="Copy & Open Webull App"
             className="flex min-h-[52px] items-center justify-center gap-1.5 rounded-2xl bg-[var(--surface2)] px-4 text-base font-bold shadow-md ring-1 ring-inset ring-white/10"
           >
-            Open in Webull App <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
-          </a>
+            {copied ? "Copied ✓ — opening Webull app…" : "Copy & Open Webull App"}{" "}
+            <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
+          </button>
           {/* The three Webull buttons' explanations, behind one
               chevron instead of three always-visible captions (user,
               Dec 4: hide the extra text). The buttons themselves
@@ -1045,8 +1403,10 @@ function DetailSheet({
               <strong className="text-[var(--text)]">Webull Desktop</strong> opens this stock's own page on
               Webull — the web trading platform has no per-stock link, it always opens on its general stocks
               page, so this goes to the stock's page instead.{" "}
-              <strong className="text-[var(--text)]">Open in Webull App</strong> opens this stock in the
-              Webull app — if the app doesn't open, tap the Webull button above instead.
+              <strong className="text-[var(--text)]">Open in Webull App</strong> is now{" "}
+              <strong className="text-[var(--text)]">Copy &amp; Open Webull App</strong>: it copies the ticker
+              and opens the Webull app — the app itself doesn't jump to a ticker from a link, so paste the
+              ticker in the app's search. If the app doesn't open, tap the Webull button above instead.
             </p>
           </CollapsibleText>
           {/* Copy-ticker fallback: search the ticker in Webull
@@ -1080,9 +1440,9 @@ function DetailSheet({
         </div>
         <CollapsibleText title="Before you trade" align="center" className="mt-4">
           <p className="text-center text-[11px] leading-relaxed text-[var(--dim)]">
-            Open the Webull website to buy and sell this stock.
-            You always place the trade yourself. Prices can move fast —
-            confirm the price there before you buy.
+            The Trade on Webull panel above places the order yourself, after a preview and a confirm tap — or
+            open the Webull website to buy and sell this stock. Prices can move fast — confirm the price
+            before you buy.
           </p>
         </CollapsibleText>
       </div>
