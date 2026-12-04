@@ -55,6 +55,7 @@ import * as schema from "./schema";
 // scan ever hits Cloudflare's per-request time limit.
 export interface Env {
   DB: D1Database;
+    ASSETS?: Fetcher;
   HALAL_MAX_PER_SCAN?: string;
   API_TOKEN?: string;
 }
