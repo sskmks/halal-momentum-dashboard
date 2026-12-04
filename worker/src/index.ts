@@ -58,7 +58,12 @@ function applyEnv(env: Env): void {
   }
 }
 
-async function runAction(env: Env, name: keyof typeof Actions, body: unknown): Promise<Response> {
+async function runAction(
+  env: Env,
+  name: keyof typeof Actions,
+  body: unknown,
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<Response> {
   const action = Actions[name];
   if (!action) return json({ error: `unknown action: ${name}` }, 404);
   const parsed = action.request.safeParse(body ?? {});
@@ -66,7 +71,7 @@ async function runAction(env: Env, name: keyof typeof Actions, body: unknown): P
     return json({ error: "invalid request", details: parsed.error.flatten() }, 400);
   }
   try {
-    const ctx = ctxFor(getDb(env));
+    const ctx = ctxFor(getDb(env), waitUntil);
     const out = await (action.handler as (ctx: unknown, args: unknown) => Promise<unknown>)(ctx, parsed.data);
     const checked = action.response.safeParse(out);
     if (!checked.success) {
@@ -81,7 +86,10 @@ async function runAction(env: Env, name: keyof typeof Actions, body: unknown): P
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  // ExecutionContext (3rd arg) gives waitUntil: a manual Refresh
+  // hands its slow full scan to it and answers in ~1s instead of
+  // blocking the response (Dec 4). Cron keeps the awaited path.
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     applyEnv(env);
     const url = new URL(request.url);
     if (request.method === "OPTIONS") {
@@ -103,7 +111,7 @@ export default {
       } catch {
         body = {};
       }
-      return runAction(env, name, body);
+      return runAction(env, name, body, (p) => ctx.waitUntil(p));
     }
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
