@@ -41,7 +41,7 @@
 //   (Cloudflare replacement for the Muse-only finance_ticker tool).
 
 import { z } from "zod";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, notInArray } from "drizzle-orm";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
@@ -68,10 +68,14 @@ export function getDb(env: Env): Db {
 // In the Muse original, `ctx` carried the database and a query-
 // invalidation hook. Here every function takes the Drizzle D1 database
 // directly; there is nothing to invalidate — the client re-fetches
-// (liveTick polls every ~1s while open).
-type Ctx = { db: Db };
-function ctxFor(db: Db): Ctx {
-  return { db };
+// (liveTick polls every ~1s while open). `waitUntil` is the Worker
+// ExecutionContext hook (Dec 4): a manual Refresh hands its slow
+// full scan to waitUntil and answers in ~1s instead of blocking the
+// response for the whole scan. Absent in cron/tests — those keep the
+// old awaited path.
+type Ctx = { db: Db; waitUntil?: (promise: Promise<unknown>) => void };
+function ctxFor(db: Db, waitUntil?: (promise: Promise<unknown>) => void): Ctx {
+  return waitUntil ? { db, waitUntil } : { db };
 }
 export { ctxFor };
 export type { Ctx };
@@ -1077,7 +1081,12 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
     screened
       .filter((s) => candidateTickers.has(s.r.ticker))
       .map(async (s) => {
-        enrichMap.set(s.r.ticker, await enrichCandidate(s.r));
+        try {
+          enrichMap.set(s.r.ticker, await enrichCandidate(s.r));
+        } catch {
+          // One candidate's quote/news failure never fails the scan;
+          // it keeps EMPTY_PILLARS (unchecked, never passed).
+        }
       }),
   );
 
@@ -1100,12 +1109,32 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
     })
     .slice(0, HALAL_MAX_PER_SCAN);
   const sourceMap = new Map<string, StoredSourceFields>();
-  for (const s of sourceCandidates) {
-    sourceMap.set(
-      s.r.ticker,
-      await checkHalalSources(s.r.ticker, prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
+  // 4 tickers in flight (Dec 4): the old one-at-a-time loop with a
+  // 350ms pause took ~2s per ticker (Musaffa alone answers in ~1.6s)
+  // — 30 tickers ≈ a minute, past the Worker's response limit, which
+  // is why the manual Refresh timed out. Four in flight keeps each
+  // source at ~2 req/s with a 200ms pause between chunks, and the
+  // 10-min 403/429 backoff in fetchSourceVerdict is untouched. One
+  // ticker's failure never fails the scan — its previous verdicts
+  // stand and the next scan retries it.
+  const HALAL_SCAN_CONCURRENCY = 4;
+  for (let i = 0; i < sourceCandidates.length; i += HALAL_SCAN_CONCURRENCY) {
+    const chunk = sourceCandidates.slice(i, i + HALAL_SCAN_CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (s) => {
+        try {
+          sourceMap.set(
+            s.r.ticker,
+            await checkHalalSources(s.r.ticker, prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
+          );
+        } catch {
+          // Keep the previous verdicts for this ticker.
+        }
+      }),
     );
-    await new Promise((resolve) => setTimeout(resolve, 350));
+    if (i + HALAL_SCAN_CONCURRENCY < sourceCandidates.length) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
   }
 
   const top: CleanRow[] = screened.map((s) => ({
@@ -1125,46 +1154,86 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
     ...(sourceMap.get(s.r.ticker) ?? prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
   }));
 
-  const statements: BatchItem<"sqlite">[] = [
-    db.delete(schema.scanRows),
-    db
-      .insert(schema.scanMeta)
-      .values({ id: 1, asOf: new Date(), totalInRange, gainersCount: ranked.length, source: usedRank })
-      .onConflictDoUpdate({
-        target: schema.scanMeta.id,
-        set: { asOf: new Date(), totalInRange, gainersCount: ranked.length, source: usedRank },
-      }),
-    ...top.map((c) =>
-      db.insert(schema.scanRows).values({
-        ticker: c.ticker,
-        name: c.name,
-        price: c.price,
-        change: c.change,
-        pctChange: c.pctChange,
-        volume: c.volume,
-        marketCap: c.marketCap,
-        nasdaqPath: c.nasdaqPath,
-        sector: c.sector,
-        industry: c.industry,
-        businessStatus: c.businessStatus,
-        businessReason: c.businessReason,
-        avgVol: c.avgVol,
-        rvol: c.rvol,
-        sharesOut: c.sharesOut,
-        newsTitle: c.newsTitle,
-        newsUrl: c.newsUrl,
-        newsAt: c.newsAt,
-        mxStatus: c.mxStatus,
-        mxAt: c.mxAt,
-        musaffaStatus: c.musaffaStatus,
-        musaffaAt: c.musaffaAt,
-        zoyaStatus: c.zoyaStatus,
-        zoyaAt: c.zoyaAt,
-      }),
-    ),
-  ];
-  const [first, ...rest] = statements;
-  if (first) await db.batch([first, ...rest]);
+  // Store the snapshot. Upserts — one write per row — instead of the
+  // old delete-all + insert-all (~400 writes per scan: 200 deletes +
+  // 200 inserts + meta). The old pattern burned D1's free daily row
+  // write limit (Dec 4: the limit was already exceeded by midday and
+  // every scan failed at this write step with D1_ERROR). Upsert needs
+  // a unique index on scan_rows.ticker (migration 0011); until that
+  // index exists the upsert throws and we fall back to the old
+  // replace-all path so scans keep storing. Rows that left the
+  // ranking are deleted (usually a handful).
+  const rowValues = (c: (typeof top)[number]) => ({
+    ticker: c.ticker,
+    name: c.name,
+    price: c.price,
+    change: c.change,
+    pctChange: c.pctChange,
+    volume: c.volume,
+    marketCap: c.marketCap,
+    nasdaqPath: c.nasdaqPath,
+    sector: c.sector,
+    industry: c.industry,
+    businessStatus: c.businessStatus,
+    businessReason: c.businessReason,
+    avgVol: c.avgVol,
+    rvol: c.rvol,
+    sharesOut: c.sharesOut,
+    newsTitle: c.newsTitle,
+    newsUrl: c.newsUrl,
+    newsAt: c.newsAt,
+    mxStatus: c.mxStatus,
+    mxAt: c.mxAt,
+    musaffaStatus: c.musaffaStatus,
+    musaffaAt: c.musaffaAt,
+    zoyaStatus: c.zoyaStatus,
+    zoyaAt: c.zoyaAt,
+  });
+  const metaValues = {
+    id: 1,
+    asOf: new Date(),
+    totalInRange,
+    gainersCount: ranked.length,
+    source: usedRank,
+  };
+  const metaUpsert = db
+    .insert(schema.scanMeta)
+    .values(metaValues)
+    .onConflictDoUpdate({ target: schema.scanMeta.id, set: metaValues });
+  try {
+    const upserts: BatchItem<"sqlite">[] = top.map((c) => {
+      const { ticker, ...rest } = rowValues(c);
+      return db
+        .insert(schema.scanRows)
+        .values({ ticker, ...rest })
+        .onConflictDoUpdate({ target: schema.scanRows.ticker, set: rest });
+    });
+    const keepTickers = top.map((c) => c.ticker);
+    const statements: BatchItem<"sqlite">[] = [metaUpsert, ...upserts];
+    if (keepTickers.length > 0) {
+      statements.push(
+        db.delete(schema.scanRows).where(notInArray(schema.scanRows.ticker, keepTickers)),
+      );
+    }
+    const [first, ...rest] = statements;
+    if (first) await db.batch([first, ...rest]);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "";
+    if (/ON CONFLICT|UNIQUE constraint/i.test(msg)) {
+      // No unique index on scan_rows.ticker yet (migration 0011 not
+      // applied): fall back to replace-all so the scan still stores.
+      console.error("[scan] upsert store failed, falling back to replace-all", e);
+      const statements: BatchItem<"sqlite">[] = [
+        db.delete(schema.scanRows),
+        metaUpsert,
+        ...top.map((c) => db.insert(schema.scanRows).values(rowValues(c))),
+      ];
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+    } else {
+      throw e;
+    }
+  }
   return { totalInRange, stored: top.length };
 }
 
@@ -1317,6 +1386,9 @@ async function fetchLiveTick(ctx: Ctx): Promise<Snapshot | null> {
 
       const snap: Snapshot = {
         asOf: new Date(),
+        // Carry the stored scan's time forward: the client watches
+        // this to know a background Refresh landed.
+        scanAsOf: prev?.scanAsOf ?? prev?.asOf ?? null,
         totalInRange,
         gainersCount: ranked.length,
         source: usedRank,
@@ -1359,6 +1431,11 @@ function toBusinessStatus(v: string): BusinessStatus {
 type SnapshotRow = CleanRow;
 type Snapshot = {
   asOf: Date | null;
+  // When the last FULL scan stored (scanMeta.asOf). Distinct from
+  // asOf (the tick's own time): the client watches scanAsOf to know
+  // a background Refresh actually landed, since liveTick re-stamps
+  // asOf every second.
+  scanAsOf: Date | null;
   totalInRange: number;
   gainersCount: number;
   source: string;
@@ -1387,6 +1464,7 @@ async function loadSnapshotFromDb(db: Db): Promise<Snapshot> {
   const overrides = await db.select().from(schema.businessOverrides).orderBy(asc(schema.businessOverrides.ticker));
   return {
     asOf: meta ? meta.asOf : null,
+    scanAsOf: meta ? meta.asOf : null,
     totalInRange: meta?.totalInRange ?? 0,
     gainersCount: meta?.gainersCount ?? 0,
     source: meta?.source ?? "1d",
@@ -1518,6 +1596,7 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
   const list2PillarMovers = list2Main.filter((r) => r.pillarsPassed === 5);
   return {
     asOf: snap.asOf ? snap.asOf.toISOString() : null,
+    scanAsOf: snap.scanAsOf ? snap.scanAsOf.toISOString() : null,
     sourceLabel: sourceLabelFor(snap.source),
     totalInRange: snap.totalInRange,
     gainersCount: snap.gainersCount,
@@ -1564,6 +1643,7 @@ async function readDashboard(ctx: Ctx) {
 
 const dashboardResponse = z.object({
   asOf: z.string().nullable(),
+  scanAsOf: z.string().nullable(),
   sourceLabel: z.string(),
   totalInRange: z.number(),
   gainersCount: z.number(),
@@ -1692,14 +1772,21 @@ async function fetchWebullDetail(ticker: string): Promise<{
 // merging pairs of s15 candles (open=first.open, close=last.close,
 // high=max, low=min, volume=sum).
 //
-// HISTORY LIMIT (verified live Dec 4 — this matters): the intraday
-// endpoint returns ONLY the latest forming candle per request, even
-// for AAPL with count=1200 — no history, whatever the params
-// (timestamp picks one single candle; direction changes nothing;
-// m60 same). Only the daily type (d1) returns full history. So the
-// intraday chart is NOT seeded with history from Webull: the client
-// builds candles live from the dashboard's own ~1s price ticks (see
-// ChartPanel), seeded with Webull's latest forming candle below.
+// HISTORY LIMIT — CORRECTION (verified live Dec 4, after the
+// first build): without a timestamp the intraday endpoint returns
+// only the latest forming candle per request — but WITH
+// ?timestamp=<unix-seconds> it returns exactly the candle at that
+// timestamp (verified with AMD: different timestamps returned
+// different exact candles). So real 10s/15s/30s history IS
+// available, one request per bucket — see fetchWebullChart, which
+// pages the last 10 minutes (10s: 120 requests of s5, merged in
+// pairs; 15s: 40 of s15; 30s: 40 of s15, merged in pairs), cached
+// 60s with a cheap tail refresh. Illiquid tickers return the same
+// last candle for timestamps after their last trade, so the merge
+// dedupes by candle time. If the history fetch fails or returns
+// nothing, the client still builds candles live from the
+// dashboard's own ~1s price ticks (see ChartPanel), seeded with
+// Webull's latest forming candle.
 // For 1m/5m the seed history comes from Yahoo Finance's free public
 // chart API instead (no key — see fetchYahooMinuteCandles), which
 // returns today's full 1m candles; 5m is aggregated from those.
@@ -1732,10 +1819,142 @@ const CHART_MERGE_PAIRS: Record<ChartTimeframe, boolean> = {
   "1m": false,
   "5m": false,
 };
+const CHART_TF_SECONDS: Record<ChartTimeframe, number> = {
+  "10s": 10,
+  "15s": 15,
+  "30s": 30,
+  "1m": 60,
+  "5m": 300,
+};
 
 const WEBULL_CHART_URL = "https://quotes-gw.webullfintech.com/api/quote/charts/query";
-const CHART_CACHE_TTL_MS = 5_000;
+// History cache TTL (Dec 4): sub-minute history is expensive to
+// rebuild (up to 120 timestamp-paged requests), so a fetched history
+// is served for 60s; the client's live ticks keep the forming
+// candle moving in between, and the tail refresh (below) only
+// re-fetches the newest buckets.
+const CHART_HISTORY_CACHE_TTL_MS = 60_000;
+const CHART_HISTORY_MINUTES = 10;
+const CHART_HISTORY_CONCURRENCY = 4;
 const chartCache = new Map<string, { at: number; candles: ChartCandle[] }>();
+
+// TickerIds never change; cache them per isolate so every chart
+// refetch doesn't re-run the Webull search.
+const tickerIdCache = new Map<string, number>();
+
+/** Base-candle timestamps to fetch for the last N minutes, oldest
+ * first. For merged timeframes (10s from s5, 30s from s15) each
+ * target bucket contributes its two base stamps, so the merged
+ * candles land exactly on the target period and match the client's
+ * live buckets. Future stamps are dropped. Pure — unit-tested. */
+export function historyBaseStamps(
+  nowSec: number,
+  tfSeconds: number,
+  baseSeconds: number,
+  minutesBack = CHART_HISTORY_MINUTES,
+): number[] {
+  const end = Math.floor(nowSec / tfSeconds) * tfSeconds;
+  const targets = Math.floor((minutesBack * 60) / tfSeconds);
+  const stamps: number[] = [];
+  for (let i = targets - 1; i >= 0; i--) {
+    const t = end - i * tfSeconds;
+    stamps.push(t);
+    if (baseSeconds < tfSeconds) stamps.push(t + baseSeconds);
+  }
+  return stamps.filter((ts) => ts <= nowSec).sort((a, b) => a - b);
+}
+
+/** Merge candle lists by time (incoming wins), sorted ascending.
+ * Pure — unit-tested. */
+export function mergeCandleLists(existing: ChartCandle[], incoming: ChartCandle[]): ChartCandle[] {
+  const byTime = new Map<number, ChartCandle>();
+  for (const c of existing) byTime.set(c.time, c);
+  for (const c of incoming) byTime.set(c.time, c);
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
+}
+
+/** Group base candles into target buckets (10s from s5, 30s from
+ * s15), aligned to the target period so they match the client's
+ * live buckets. A target bucket with no base candle is skipped (a
+ * gap — honest for illiquid tickers). Pure — unit-tested. */
+export function mergeBaseCandlesInto(base: ChartCandle[], tfSeconds: number): ChartCandle[] {
+  const byBucket = new Map<number, ChartCandle>();
+  for (const c of base) {
+    const bucket = Math.floor(c.time / tfSeconds) * tfSeconds;
+    const cur = byBucket.get(bucket);
+    if (!cur) {
+      byBucket.set(bucket, {
+        time: bucket,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume,
+      });
+    } else {
+      // Base candles arrive time-sorted; later ones close the bucket.
+      cur.high = Math.max(cur.high, c.high);
+      cur.low = Math.min(cur.low, c.low);
+      cur.close = c.close;
+      cur.volume += c.volume;
+    }
+  }
+  return [...byBucket.values()].sort((a, b) => a.time - b.time);
+}
+
+/** One Webull candle at one timestamp (timestamp paging, verified
+ * live Dec 4: count=1 & timestamp=<unix-seconds> returns exactly
+ * the candle at that timestamp; without timestamp it returns only
+ * the latest candle). Null when the bucket has no candle yet or
+ * the request fails (after one retry) — callers skip it. */
+async function fetchWebullCandleAt(
+  tickerId: number,
+  baseType: string,
+  ts: number,
+  attempt = 0,
+): Promise<ChartCandle | null> {
+  try {
+    const res = await fetch(
+      `${WEBULL_CHART_URL}?tickerIds=${tickerId}&type=${baseType}&count=1&timestamp=${ts}`,
+      { headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" }, signal: AbortSignal.timeout(5_000) },
+    );
+    if (!res.ok) throw new Error(`Webull chart ${res.status}`);
+    const json = (await res.json()) as unknown;
+    const candles = parseWebullChartData(json);
+    return candles[0] ?? null;
+  } catch {
+    if (attempt === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return fetchWebullCandleAt(tickerId, baseType, ts, 1);
+    }
+    return null;
+  }
+}
+
+/** Fetch base candles for a list of bucket timestamps, 4 in
+ * flight. Per-bucket failures are skipped — never fail the whole
+ * chart. (Webull drops connections on big bursts — 12-way saw
+ * RemoteDisconnected, 4-way saw 1 failure in 12 — hence the
+ * modest concurrency plus one retry per bucket.) */
+async function fetchWebullBuckets(
+  tickerId: number,
+  baseType: string,
+  stamps: number[],
+): Promise<ChartCandle[]> {
+  const out: ChartCandle[] = [];
+  for (let i = 0; i < stamps.length; i += CHART_HISTORY_CONCURRENCY) {
+    const chunk = stamps.slice(i, i + CHART_HISTORY_CONCURRENCY);
+    const settled = await Promise.allSettled(chunk.map((ts) => fetchWebullCandleAt(tickerId, baseType, ts)));
+    for (const s of settled) {
+      if (s.status === "fulfilled" && s.value) out.push(s.value);
+    }
+    if (i + CHART_HISTORY_CONCURRENCY < stamps.length) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  out.sort((a, b) => a.time - b.time);
+  return mergeCandleLists([], out);
+}
 
 /** Parse Webull's chart .data strings into ascending candles. Pure — unit-tested. */
 export function parseWebullChartData(data: unknown): ChartCandle[] {
@@ -1801,6 +2020,8 @@ export function mergeCandlePairs(candles: ChartCandle[]): ChartCandle[] {
 }
 
 async function fetchWebullTickerId(ticker: string): Promise<number | null> {
+  const cachedId = tickerIdCache.get(ticker);
+  if (cachedId !== undefined) return cachedId;
   try {
     const s = await fetch(
       `https://quotes-gw.webullfintech.com/api/search/pc/tickers?keyword=${encodeURIComponent(ticker)}&pageIndex=1&pageSize=5`,
@@ -1809,33 +2030,72 @@ async function fetchWebullTickerId(ticker: string): Promise<number | null> {
     if (!s.ok) return null;
     const sj = (await s.json()) as { data?: { tickerId?: number; symbol?: string }[] };
     const hit = (sj.data ?? []).find((d) => (d.symbol ?? "").toUpperCase() === ticker) ?? sj.data?.[0];
-    return hit?.tickerId ?? null;
+    const id = hit?.tickerId ?? null;
+    if (id) tickerIdCache.set(ticker, id);
+    return id;
   } catch {
     return null;
   }
 }
 
+// Sub-minute history via Webull timestamp paging (Dec 4): the
+// chart endpoint returns exactly the candle at
+// ?tickerIds=<id>&type=s5|s15&count=1&timestamp=<unix-seconds> —
+// verified live Dec 4 with AMD (different timestamps returned
+// different exact candles). Without a timestamp it returns only
+// the latest candle, which is why the first build had no history.
+// 10s = s5 buckets merged in pairs (120 requests), 15s = s15
+// buckets (40), 30s = s15 buckets merged in pairs (40), all for
+// the last 10 minutes. History is cached 60s; on cache expiry only
+// the newest buckets are re-fetched and merged into the cached
+// array, so the chart's 5s refetch does NOT re-fire 120 requests.
+// If the history fetch fails or returns nothing, the caller gets
+// the cached candles (or []) and the chart falls back to its
+// live-tick accumulation — never a crash or blank chart.
 async function fetchWebullChart(ticker: string, timeframe: ChartTimeframe): Promise<ChartCandle[]> {
   const key = `${ticker}:${timeframe}`;
   const cached = chartCache.get(key);
-  if (cached && Date.now() - cached.at < CHART_CACHE_TTL_MS) return cached.candles;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const baseType = CHART_BASE_TYPE[timeframe];
+  const baseSeconds = baseType === "s5" ? 5 : 15;
+  const tfSeconds = CHART_TF_SECONDS[timeframe];
+  const merged = CHART_MERGE_PAIRS[timeframe];
+  const toTimeframe = (base: ChartCandle[]): ChartCandle[] =>
+    merged ? mergeBaseCandlesInto(base, tfSeconds) : base;
   try {
     const tickerId = await fetchWebullTickerId(ticker);
-    if (!tickerId) return [];
-    const res = await fetch(
-      `${WEBULL_CHART_URL}?tickerIds=${tickerId}&type=${CHART_BASE_TYPE[timeframe]}&count=120`,
-      { headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" }, signal: AbortSignal.timeout(10_000) },
-    );
-    if (!res.ok) return [];
-    const json = (await res.json()) as unknown;
-    let candles = parseWebullChartData(json);
-    if (CHART_MERGE_PAIRS[timeframe]) candles = mergeCandlePairs(candles);
+    if (!tickerId) return cached?.candles ?? [];
+    if (cached && Date.now() - cached.at < CHART_HISTORY_CACHE_TTL_MS) return cached.candles;
+    let candles: ChartCandle[];
+    if (cached) {
+      // Tail refresh: only the newest buckets (last ~1 minute),
+      // merged into the cached history; candles older than 10
+      // minutes are dropped.
+      const tailBase = await fetchWebullBuckets(
+        tickerId,
+        baseType,
+        historyBaseStamps(nowSec, tfSeconds, baseSeconds, 1),
+      );
+      const cutoff = nowSec - CHART_HISTORY_MINUTES * 60;
+      candles = mergeCandleLists(
+        cached.candles.filter((c) => c.time >= cutoff),
+        toTimeframe(tailBase),
+      );
+    } else {
+      // Full history: the last 10 minutes, one request per bucket.
+      const base = await fetchWebullBuckets(
+        tickerId,
+        baseType,
+        historyBaseStamps(nowSec, tfSeconds, baseSeconds),
+      );
+      candles = toTimeframe(base);
+    }
     chartCache.set(key, { at: Date.now(), candles });
     return candles;
   } catch {
     // A chart failure must never take down the detail sheet: the
     // client shows "No chart data yet" and retries on its next tick.
-    return [];
+    return cached?.candles ?? [];
   }
 }
 
@@ -1931,6 +2191,132 @@ export function aggregateCandles(candles: ChartCandle[], seconds: number): Chart
   return out;
 }
 
+// ---------- background scan + sweep (Dec 4) ----------
+
+/** The stored snapshot's time (scanMeta.asOf), for the manual
+ * Refresh response baseline. Cheap D1 read; null when unreadable. */
+async function readScanAsOf(ctx: Ctx): Promise<string | null> {
+  try {
+    const metaRows = await ctx.db.select().from(schema.scanMeta).limit(1);
+    const meta = metaRows[0];
+    return meta ? meta.asOf.toISOString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Full-coverage halal pass over the stored ranking (the loop
+ * behind runHalalSweep, shared with the manual Refresh background
+ * job). Only tickers with a due source are checked; a ticker whose
+ * fresh verdicts equal the stored ones is NOT rewritten (saves D1
+ * row-writes — verdicts last 7 days, so most re-checks are
+ * no-ops). Time-boxed: stops when the budget is spent — the pass
+ * is resumable, since only due tickers are picked up next time. */
+async function runSweepPass(
+  ctx: Ctx,
+  budgetMs: number,
+): Promise<{ checkedTickers: number; gainersChecked: number }> {
+  const startedAt = Date.now();
+  const db = ctx.db;
+  const rows = await db
+    .select()
+    .from(schema.scanRows)
+    .orderBy(asc(schema.scanRows.id))
+    .limit(MAX_STORED_ROWS);
+  let checkedTickers = 0;
+  // Four tickers in flight: each source still sees only ~2 req/s
+  // (Musaffa's own ~1.6s response is the pacing), and a 403/429
+  // blocks that source for 10 minutes with its tickers left honestly
+  // unchecked (see fetchSourceVerdict).
+  const SWEEP_CONCURRENCY = 4;
+  for (let i = 0; i < rows.length; i += SWEEP_CONCURRENCY) {
+    if (Date.now() - startedAt > budgetMs) break;
+    const chunk = rows.slice(i, i + SWEEP_CONCURRENCY);
+    await Promise.allSettled(
+      chunk.map(async (row) => {
+        const prev: StoredSourceFields = {
+          mxStatus: toSourceStatus(row.mxStatus),
+          mxAt: row.mxAt,
+          musaffaStatus: toSourceStatus(row.musaffaStatus),
+          musaffaAt: row.musaffaAt,
+          zoyaStatus: toSourceStatus(row.zoyaStatus),
+          zoyaAt: row.zoyaAt,
+        };
+        if (!HALAL_SOURCES.some(({ key }) => sourceNeedsCheck(storedSource(prev, key)))) return;
+        let fresh: StoredSourceFields;
+        try {
+          fresh = await checkHalalSources(row.ticker, prev);
+        } catch {
+          return;
+        }
+        // Skip the write when nothing changed.
+        if (
+          fresh.mxStatus === prev.mxStatus &&
+          fresh.musaffaStatus === prev.musaffaStatus &&
+          fresh.zoyaStatus === prev.zoyaStatus &&
+          String(fresh.mxAt) === String(prev.mxAt) &&
+          String(fresh.musaffaAt) === String(prev.musaffaAt) &&
+          String(fresh.zoyaAt) === String(prev.zoyaAt)
+        ) {
+          return;
+        }
+        await db
+          .update(schema.scanRows)
+          .set({
+            mxStatus: fresh.mxStatus,
+            mxAt: fresh.mxAt,
+            musaffaStatus: fresh.musaffaStatus,
+            musaffaAt: fresh.musaffaAt,
+            zoyaStatus: fresh.zoyaStatus,
+            zoyaAt: fresh.zoyaAt,
+          })
+          .where(eq(schema.scanRows.ticker, row.ticker));
+        checkedTickers++;
+      }),
+    );
+    if (i + SWEEP_CONCURRENCY < rows.length) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+  return { checkedTickers, gainersChecked: rows.length };
+}
+
+// Manual Refresh background job (Dec 4): the old inline scan took
+// ~60s and timed out, showing "Refresh failed" while the feed was
+// fine. The scan now runs via ctx.waitUntil and the response
+// returns in ~1s; the client watches scanAsOf for it landing.
+// At most one background scan runs per isolate — extra taps just
+// report "already running".
+let backgroundScanInFlight = false;
+
+async function runManualScanInBackground(ctx: Ctx): Promise<void> {
+  const startedAt = Date.now();
+  try {
+    try {
+      await fetchAndStoreScan(ctx);
+    } catch (e) {
+      // A failed background scan is silent: the last good snapshot
+      // stays, liveTick keeps flowing, the button just stops
+      // spinning (the client times out "Scanning…" after 90s).
+      console.error("[refresh] background scan failed", e);
+    }
+    // Sweep pass afterwards, time-boxed to the Worker's ~30s budget
+    // so the whole background job fits: List 2 coverage actually
+    // grows on every manual Refresh instead of stalling at the
+    // per-scan cap.
+    const leftMs = 25_000 - (Date.now() - startedAt);
+    if (leftMs > 3_000) {
+      try {
+        await runSweepPass(ctx, leftMs);
+      } catch (e) {
+        console.error("[refresh] background sweep failed", e);
+      }
+    }
+  } finally {
+    backgroundScanInFlight = false;
+  }
+}
+
 // ---------- actions ----------
 
 // Plain action table (replaces the Muse defineAction() wrapper).
@@ -2008,21 +2394,69 @@ export const Actions: Record<string, ActionDef> = {
     response: z.object({
       ok: z.boolean(),
       skipped: z.boolean(),
+      // Manual refreshes are non-blocking: `started` means a
+      // background scan is running; `asOf` is the stored scan's time
+      // at tap time, the client's baseline for watching it land.
+      started: z.boolean(),
       totalInRange: z.number(),
       stored: z.number(),
+      asOf: z.string().nullable(),
     }),
     async handler(ctx, args) {
       if (args.source === "scheduled" && !inRefreshWindow(new Date())) {
-        return { ok: true, skipped: true, totalInRange: 0, stored: 0 };
+        return { ok: true, skipped: true, started: false, totalInRange: 0, stored: 0, asOf: null };
+      }
+      if (args.source === "manual") {
+        // Non-blocking (Dec 4): the old inline scan took ~60s and
+        // timed out, showing "Refresh failed" while the feed itself
+        // was fine. The scan now runs in the background via
+        // waitUntil and this returns in ~1s; the client watches
+        // scanAsOf for it landing (liveTick picks it up ~1s after
+        // it stores).
+        if (!ctx.waitUntil) {
+          // No waitUntil (local dev / tests): old awaited path.
+          const r = await fetchAndStoreScan(ctx);
+          return {
+            ok: true,
+            skipped: false,
+            started: false,
+            totalInRange: r.totalInRange,
+            stored: r.stored,
+            asOf: await readScanAsOf(ctx),
+          };
+        }
+        // Claim the background slot synchronously, before any await,
+        // so two concurrent taps can't both start a scan.
+        if (backgroundScanInFlight) {
+          return {
+            ok: true,
+            skipped: false,
+            started: false,
+            totalInRange: 0,
+            stored: 0,
+            asOf: await readScanAsOf(ctx),
+          };
+        }
+        backgroundScanInFlight = true;
+        const beforeAsOf = await readScanAsOf(ctx);
+        ctx.waitUntil(runManualScanInBackground(ctx));
+        return { ok: true, skipped: false, started: true, totalInRange: 0, stored: 0, asOf: beforeAsOf };
       }
       const r = await fetchAndStoreScan(ctx);
-      return { ok: true, skipped: false, totalInRange: r.totalInRange, stored: r.stored };
+      return {
+        ok: true,
+        skipped: false,
+        started: false,
+        totalInRange: r.totalInRange,
+        stored: r.stored,
+        asOf: await readScanAsOf(ctx),
+      };
     },
   }),
 
   runHalalSweep: ({
     description:
-      "Runs a fresh full scan, then checks EVERY stock in the stored Webull Top Gainers ranking (all prices — List 2 has no price limit) against all three halal sources (Muslim Xchange, Musaffa, Zoya), highest gainers first, until every name has a current verdict from each source — the full-coverage pass behind List 2 (the per-scan cap in the regular scan only covers the first 30 due names). One ticker at a time with a pause so the sources don't rate-limit; a source that answers 403/429 is left alone for 10 minutes and its tickers stay unchecked rather than getting a fake verdict. Returns how many tickers were checked in this run and the resulting List 2 counts (halal / not halal / still unchecked).",
+      "Runs a fresh full scan, then checks EVERY stock in the stored Webull Top Gainers ranking (all prices — List 2 has no price limit) against all three halal sources (Muslim Xchange, Musaffa, Zoya), highest gainers first, until every name has a current verdict from each source — the full-coverage pass behind List 2 (the per-scan cap in the regular scan only covers the first 30 due names). Four tickers in flight with a pause between chunks so the sources don't rate-limit; a source that answers 403/429 is left alone for 10 minutes and its tickers stay unchecked rather than getting a fake verdict. Time-boxed to ~25s per call — the pass resumes with still-due tickers on the next call. Returns how many tickers were checked in this run and the resulting List 2 counts (halal / not halal / still unchecked).",
     request: z.object({}),
     response: sweepResponse,
     handler: async (ctx): Promise<z.infer<typeof sweepResponse>> => {
@@ -2031,55 +2465,19 @@ export const Actions: Record<string, ActionDef> = {
       } catch {
         // Sweep whatever snapshot is stored rather than failing.
       }
-      const db = ctx.db;
       // List 2 covers the whole stored ranking at every price (its
       // $1-$20 limit was removed Dec 3), so the sweep checks every
       // stored row.
-      const rows = await db
-        .select()
-        .from(schema.scanRows)
-        .orderBy(asc(schema.scanRows.id))
-        .limit(MAX_STORED_ROWS);
-      let checkedTickers = 0;
-      // Two tickers in flight at a time: each source still sees only
-      // about one request a second (Musaffa's own ~1.6s response time
-      // is the pacing), and a 403/429 blocks that source for 10
-      // minutes with its tickers left honestly unchecked.
-      for (let i = 0; i < rows.length; i += 2) {
-        const chunk = rows.slice(i, i + 2);
-        await Promise.all(
-          chunk.map(async (row) => {
-            const prev: StoredSourceFields = {
-              mxStatus: toSourceStatus(row.mxStatus),
-              mxAt: row.mxAt,
-              musaffaStatus: toSourceStatus(row.musaffaStatus),
-              musaffaAt: row.musaffaAt,
-              zoyaStatus: toSourceStatus(row.zoyaStatus),
-              zoyaAt: row.zoyaAt,
-            };
-            if (!HALAL_SOURCES.some(({ key }) => sourceNeedsCheck(storedSource(prev, key)))) return;
-            const fresh = await checkHalalSources(row.ticker, prev);
-            await db
-              .update(schema.scanRows)
-              .set({
-                mxStatus: fresh.mxStatus,
-                mxAt: fresh.mxAt,
-                musaffaStatus: fresh.musaffaStatus,
-                musaffaAt: fresh.musaffaAt,
-                zoyaStatus: fresh.zoyaStatus,
-                zoyaAt: fresh.zoyaAt,
-              })
-              .where(eq(schema.scanRows.ticker, row.ticker));
-            checkedTickers++;
-          }),
-        );
-        await new Promise((resolve) => setTimeout(resolve, 200));
-      }
+      // Time-boxed to the Worker's ~30s budget: a full sweep of ~200
+      // tickers takes longer than one request allows, so this pass
+      // covers what fits and reports honestly — the next call
+      // resumes with the still-due tickers.
+      const { checkedTickers, gainersChecked } = await runSweepPass(ctx, 25_000);
       const dash = await readDashboard(ctx);
       return {
         ok: true,
         checkedTickers,
-        gainersChecked: rows.length,
+        gainersChecked,
         list2HalalCount: dash.list2PassCount,
         list2OutCount: dash.list2OutCount,
         list2CheckCount: dash.list2CheckCount,
@@ -2406,7 +2804,7 @@ export const Actions: Record<string, ActionDef> = {
 
   getChart: ({
     description:
-      "Candlestick history for the detail-sheet chart — free, no key. 1m/5m: today's full 1m history from Yahoo Finance's free public chart API (5m aggregated from it), because Webull's intraday endpoint returns only the latest candle (verified Dec 4). 10s/15s/30s: Webull's public chart endpoint (10s = merged pairs of 5s candles, 30s = merged pairs of 15s). The client builds further candles live from the ~1s price ticks while the sheet is open. A read, not a mutation — no API_TOKEN gate. Never throws: on any failure it returns an empty candle list so the sheet keeps working.",
+      "Candlestick history for the detail-sheet chart — free, no key. 1m/5m: today's full 1m history from Yahoo Finance's free public chart API (5m aggregated from it), because Webull's intraday endpoint returns only the latest candle without a timestamp (verified Dec 4). 10s/15s/30s: real history from Webull's public chart endpoint via timestamp paging (verified Dec 4: ?timestamp=<unix-seconds> returns exactly the candle at that timestamp) — 10s = merged pairs of 5s candles over the last 10 minutes (120 requests), 15s = 15s buckets (40), 30s = merged pairs of 15s buckets (40), cached 60s with a cheap tail refresh on refetch. The client builds further candles live from the ~1s price ticks while the sheet is open. A read, not a mutation — no API_TOKEN gate. Never throws: on any failure it returns an empty candle list so the sheet keeps working.",
     request: z.object({
       ticker: z.string().trim().min(1).max(6),
       timeframe: z.enum(["10s", "15s", "30s", "1m", "5m"]),
