@@ -996,6 +996,34 @@ function DetailSheet({
             trading platform has no per-stock link — it always opens on its general stocks page, so this
             goes to the stock's page instead.)
           </p>
+          {/* OPEN IN WEBULL APP — directly under the Webull Desktop
+              button, at the user's direction (Dec 4: "add a direct
+              link where I can ... take me to Webull app to ... the
+              same taker that I click ... so I can trade as fast as
+              possible"). There is NO documented public Webull
+              app-scheme deep link, so none is used here. The reliable
+              iOS route is a Universal Link: this is a plain https
+              link to the SAME per-stock Webull page the Webull
+              button above uses (webullUrl, falling back to the US
+              stocks page). Opened in Safari, iOS hands it to the
+              installed Webull app, which opens on that same stock,
+              already logged in, with the user's own layout — no
+              Webull account connection, OAuth or API trading is
+              involved, and no app-scheme, App Store, Shortcuts
+              or Chrome link is used. */}
+          <a
+            href={webullWebUrl ?? WEBULL_STOCKS_URL}
+            target="_blank"
+            rel="noreferrer"
+            aria-label="Open in Webull App"
+            className="flex min-h-[52px] items-center justify-center gap-1.5 rounded-2xl bg-[var(--surface2)] px-4 text-base font-bold shadow-md ring-1 ring-inset ring-white/10"
+          >
+            Open in Webull App <ExternalLink size={17} strokeWidth={2.5} aria-hidden />
+          </a>
+          <p className="text-[12px] leading-relaxed text-[var(--dim)]">
+            Opens this stock in the Webull app (Safari). If the app doesn't open, tap the Webull button
+            above instead.
+          </p>
           {/* Copy-ticker fallback: search the ticker in Webull
               yourself if the web page doesn't load. */}
           <div className="rounded-2xl bg-[var(--surface2)] px-4 py-3 text-[13px] leading-relaxed text-[var(--dim)] ring-1 ring-inset ring-white/5">
