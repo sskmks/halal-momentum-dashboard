@@ -1199,6 +1199,25 @@ async function recordScanDiag(db: Db, step: string, error: string): Promise<void
   }
 }
 
+/** D1 batch size cap (Dec 7): a single `db.batch()` carrying ~200
+ * row upserts exceeds SQLite/D1's per-batch SQL-variable limit
+ * ("D1_ERROR: too many SQL variables") and kills the whole scan at
+ * the store step — that is why every scan since Dec 5 failed to
+ * store and the snapshot stayed frozen. Keep every batch small
+ * (25 statements is well under the limit) and run the chunks
+ * sequentially. */
+const STORE_BATCH_SIZE = 25;
+
+/** Run Drizzle statements through `db.batch()` in small chunks so no
+ * single batch can hit D1's per-batch SQL-variable limit. */
+async function runBatches(db: Db, statements: BatchItem<"sqlite">[], size = STORE_BATCH_SIZE): Promise<void> {
+  for (let i = 0; i < statements.length; i += size) {
+    const chunk = statements.slice(i, i + size);
+    const [first, ...rest] = chunk;
+    if (first) await db.batch([first, ...rest]);
+  }
+}
+
 /** Store a whole snapshot. Upserts — one write per row — instead of the
  * old delete-all + insert-all (~400 writes per scan: 200 deletes +
  * 200 inserts + meta). The old pattern burned D1's free daily row
@@ -1207,7 +1226,9 @@ async function recordScanDiag(db: Db, step: string, error: string): Promise<void
  * a unique index on scan_rows.ticker (migration 0011); until that
  * index exists the upsert throws and we fall back to the old
  * replace-all path so scans keep storing. Rows that left the
- * ranking are deleted (usually a handful). */
+ * ranking are deleted (usually a handful). The writes run in small
+ * batches (STORE_BATCH_SIZE) — one ~200-statement batch exceeds
+ * D1's per-batch SQL-variable limit and fails the whole store. */
 async function storeSnapshot(
   db: Db,
   rows: CleanRow[],
@@ -1233,27 +1254,29 @@ async function storeSnapshot(
         .onConflictDoUpdate({ target: schema.scanRows.ticker, set: rest });
     });
     const keepTickers = rows.map((c) => c.ticker);
-    const statements: BatchItem<"sqlite">[] = [metaUpsert, ...upserts];
+    // Meta first, then the row upserts in small chunks, then the
+    // prune of rows that left the ranking last — so a partial store
+    // is never missing the meta and never drops a row that a later
+    // chunk is about to upsert.
+    await db.batch([metaUpsert]);
+    await runBatches(db, upserts);
     if (keepTickers.length > 0) {
-      statements.push(
+      await db.batch([
         db.delete(schema.scanRows).where(notInArray(schema.scanRows.ticker, keepTickers)),
-      );
+      ]);
     }
-    const [first, ...rest] = statements;
-    if (first) await db.batch([first, ...rest]);
   } catch (e) {
     const msg = e instanceof Error ? e.message : "";
     if (/ON CONFLICT|UNIQUE constraint/i.test(msg)) {
       // No unique index on scan_rows.ticker yet (migration 0011 not
       // applied): fall back to replace-all so the scan still stores.
       console.error("[scan] upsert store failed, falling back to replace-all", e);
-      const statements: BatchItem<"sqlite">[] = [
-        db.delete(schema.scanRows),
-        metaUpsert,
-        ...rows.map((c) => db.insert(schema.scanRows).values(scanRowValues(c))),
-      ];
-      const [first, ...rest] = statements;
-      if (first) await db.batch([first, ...rest]);
+      await db.batch([db.delete(schema.scanRows)]);
+      await db.batch([metaUpsert]);
+      await runBatches(
+        db,
+        rows.map((c) => db.insert(schema.scanRows).values(scanRowValues(c))),
+      );
     } else {
       throw e;
     }
@@ -1263,7 +1286,9 @@ async function storeSnapshot(
 /** Write back only the rows enrichment actually changed (the
  * enrichment phase's update step). Never throws: a failed
  * enrichment write must not fail the scan — the core snapshot is
- * already stored, so enrichment just waits for the next scan. */
+ * already stored, so enrichment just waits for the next scan.
+ * Chunked like the core store — one big batch would hit D1's
+ * per-batch SQL-variable limit the same way. */
 async function updateSnapshotRows(db: Db, rows: CleanRow[]): Promise<number> {
   if (rows.length === 0) return 0;
   try {
@@ -1274,8 +1299,7 @@ async function updateSnapshotRows(db: Db, rows: CleanRow[]): Promise<number> {
         .values({ ticker, ...rest })
         .onConflictDoUpdate({ target: schema.scanRows.ticker, set: rest });
     });
-    const [first, ...rest] = upserts;
-    if (first) await db.batch([first, ...rest]);
+    await runBatches(db, upserts);
     return rows.length;
   } catch (e) {
     console.error("[scan] enrichment update failed — core snapshot already stored", e);
