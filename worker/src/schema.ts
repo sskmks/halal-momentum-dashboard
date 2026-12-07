@@ -118,3 +118,18 @@ export const starred = sqliteTable("starred", {
     .notNull()
     .$defaultFn(() => new Date()),
 });
+
+// Single-row scan diagnostic (Dec 7, id = 1): where the last full
+// scan failed (or that it succeeded), with the error message —
+// readable from D1 when the Worker's logs are not reachable
+// (logpush off, no tail consumer). One row only, upserted on every
+// record, so it never grows and costs at most 1 D1 write per scan.
+// The scan never depends on this table: the diagnostic write is
+// best-effort and a missing table (migration not applied yet) is
+// silently ignored.
+export const scanDiag = sqliteTable("scan_diag", {
+  id: integer("id").primaryKey(),
+  step: text("step").notNull().default(""),
+  error: text("error").notNull().default(""),
+  at: integer("at", { mode: "timestamp_ms" }).notNull(),
+});

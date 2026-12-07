@@ -1171,6 +1171,34 @@ function scanRowValues(c: CleanRow) {
   };
 }
 
+function scanErrorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** Scan diagnostic (Dec 7): the Worker's logs are not reachable
+ * (logpush off, no tail consumer), so a failing scan leaves no
+ * trace of WHERE it failed. This records the step + error message
+ * in the single-row scan_diag table, readable via getScanDiag.
+ * Best-effort and never throws: a diagnostic write must never
+ * change the scan's outcome, and it is a single-statement upsert
+ * (not the 200-row batch), so it still lands when the batch
+ * itself is the failing step. A missing table (migration 0012
+ * not applied yet) is silently ignored. */
+async function recordScanDiag(db: Db, step: string, error: string): Promise<void> {
+  try {
+    const detail = error.slice(0, 500);
+    await db
+      .insert(schema.scanDiag)
+      .values({ id: 1, step, error: detail, at: new Date() })
+      .onConflictDoUpdate({
+        target: schema.scanDiag.id,
+        set: { step, error: detail, at: new Date() },
+      });
+  } catch {
+    // Diagnostic only — the scan's own outcome is unaffected.
+  }
+}
+
 /** Store a whole snapshot. Upserts — one write per row — instead of the
  * old delete-all + insert-all (~400 writes per scan: 200 deletes +
  * 200 inserts + meta). The old pattern burned D1's free daily row
@@ -1279,6 +1307,7 @@ export function enrichmentChanged(core: CleanRow, merged: CleanRow): boolean {
 
 export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stored: number }> {
   const startedAt = Date.now();
+  const db = ctx.db;
   // Enrichment must finish by this time (20s after scan start, so
   // the final update write still fits the Worker's ~30s budget);
   // the core snapshot below is NOT time-boxed — it must land.
@@ -1310,7 +1339,13 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
     }
   }
   if (ranked.length === 0) {
-    throw lastError instanceof Error ? lastError : new Error("Webull Top Gainers returned no rows");
+    // Diagnostic (Dec 7): the ranking fetch is the first thing a
+    // scan does — if Webull answers nothing for every session type,
+    // record it before throwing so the failure is readable in D1.
+    const err =
+      lastError instanceof Error ? lastError : new Error("Webull Top Gainers returned no rows");
+    await recordScanDiag(db, "webull_ranking", scanErrorMessage(err));
+    throw err;
   }
 
   // Business data for the screen. If the screener is unreachable the scan
@@ -1318,12 +1353,21 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
   let bizMap = new Map<string, BizInfo>();
   try {
     bizMap = await fetchBusinessMap();
-  } catch {
+  } catch (e) {
+    // Diagnostic only: the scan continues on an empty map (every row
+    // 'unknown'), so this record is overwritten by the scan's final
+    // outcome — it only survives if the scan dies right after this.
+    await recordScanDiag(db, "business_map", scanErrorMessage(e));
     bizMap = new Map();
   }
 
-  const db = ctx.db;
-  const overrideRows = await db.select().from(schema.businessOverrides);
+  let overrideRows: (typeof schema.businessOverrides.$inferSelect)[];
+  try {
+    overrideRows = await db.select().from(schema.businessOverrides);
+  } catch (e) {
+    await recordScanDiag(db, "d1_reads", scanErrorMessage(e));
+    throw e;
+  }
   const overrideMap = new Map(overrideRows.map((o) => [o.ticker, { status: o.status, reason: o.reason }]));
 
   // Webull's ranking is stored WHOLE — Webull's order is kept exactly;
@@ -1347,7 +1391,13 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
   // (verdicts re-screen about quarterly; a name that turns halal in
   // this scan's source checks gets its pillar data on the next scan,
   // a minute later, and is never shown 5/5 before then).
-  const prevRows = await db.select().from(schema.scanRows);
+  let prevRows: (typeof schema.scanRows.$inferSelect)[];
+  try {
+    prevRows = await db.select().from(schema.scanRows);
+  } catch (e) {
+    await recordScanDiag(db, "d1_reads", scanErrorMessage(e));
+    throw e;
+  }
   const prevSourceMap = new Map(
     prevRows.map((r) => [
       r.ticker,
@@ -1397,173 +1447,191 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
     ...(prevNewsMap.get(s.r.ticker) ?? { newsTitle: null, newsUrl: null, newsAt: null }),
     ...(prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
   }));
-  await storeSnapshot(db, coreRows, { totalInRange, gainersCount: ranked.length, source: usedRank });
+  try {
+    await storeSnapshot(db, coreRows, { totalInRange, gainersCount: ranked.length, source: usedRank });
+  } catch (e) {
+    // Diagnostic (Dec 7): the core store is the step that must land —
+    // if the 200-row upsert batch fails, this is the record that says so.
+    await recordScanDiag(db, "core_store", scanErrorMessage(e));
+    throw e;
+  }
 
-  // ---- Phase 2: enrichment, time-boxed to enrichDeadline. ----
-  // Every phase below checks the deadline before starting a chunk
-  // and races each chunk against it, so the scan can never overrun
-  // the Worker's budget again. A cut-short phase just leaves that
-  // enrichment for the next scan (5 minutes later) — the fresh
-  // ranking is already stored.
-  //
-  // 5 Pillars enrichment: only $2-$20 names already past the session's
-  // gain threshold that pass one of the two halal rules can qualify —
-  // business-clean (List 1's rule) or halal on MX / Musaffa / Zoya in
-  // the previous snapshot (List 2's rule) — so only they pay for the
-  // extra per-ticker fetches (top 30, in Webull's order).
-  const gainMin = pillarGainThreshold(usedRank);
-  const candidateTickers = new Set(
-    screened
-      .filter(
-        (s) =>
-          (s.businessStatus === "clean" ||
-            list2VerdictFor(prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES).verdict === "halal") &&
-          s.r.price >= 2 &&
-          s.r.price <= 20 &&
-          s.r.pctChange >= gainMin,
-      )
-      .slice(0, PILLAR_MAX_CANDIDATES)
-      .map((s) => s.r.ticker),
-  );
-  const enrichMap = new Map<string, PillarFields>();
-  if (Date.now() < enrichDeadline && candidateTickers.size > 0) {
-    // One Promise.all for all candidates (parallel, like before),
-    // raced against the deadline: a slow batch is cut off and the
-    // candidates that already finished still land in enrichMap.
-    await raceDeadline(
-      Promise.all(
-        screened
-          .filter((s) => candidateTickers.has(s.r.ticker))
-          .map(async (s) => {
+  try {
+    // ---- Phase 2: enrichment, time-boxed to enrichDeadline. ----
+    // Every phase below checks the deadline before starting a chunk
+    // and races each chunk against it, so the scan can never overrun
+    // the Worker's budget again. A cut-short phase just leaves that
+    // enrichment for the next scan (5 minutes later) — the fresh
+    // ranking is already stored.
+    //
+    // 5 Pillars enrichment: only $2-$20 names already past the session's
+    // gain threshold that pass one of the two halal rules can qualify —
+    // business-clean (List 1's rule) or halal on MX / Musaffa / Zoya in
+    // the previous snapshot (List 2's rule) — so only they pay for the
+    // extra per-ticker fetches (top 30, in Webull's order).
+    const gainMin = pillarGainThreshold(usedRank);
+    const candidateTickers = new Set(
+      screened
+        .filter(
+          (s) =>
+            (s.businessStatus === "clean" ||
+              list2VerdictFor(prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES).verdict === "halal") &&
+            s.r.price >= 2 &&
+            s.r.price <= 20 &&
+            s.r.pctChange >= gainMin,
+        )
+        .slice(0, PILLAR_MAX_CANDIDATES)
+        .map((s) => s.r.ticker),
+    );
+    const enrichMap = new Map<string, PillarFields>();
+    if (Date.now() < enrichDeadline && candidateTickers.size > 0) {
+      // One Promise.all for all candidates (parallel, like before),
+      // raced against the deadline: a slow batch is cut off and the
+      // candidates that already finished still land in enrichMap.
+      await raceDeadline(
+        Promise.all(
+          screened
+            .filter((s) => candidateTickers.has(s.r.ticker))
+            .map(async (s) => {
+              try {
+                enrichMap.set(s.r.ticker, await enrichCandidate(s.r));
+              } catch {
+                // One candidate's quote/news failure never fails the scan;
+                // it keeps EMPTY_PILLARS (unchecked, never passed).
+              }
+            }),
+        ),
+        enrichDeadline,
+      );
+    }
+
+    // News for the whole ranking (Dec 7): every gainer's latest
+    // headline, up to 140 per scan in Webull's order — the pillar
+    // candidates above already have fresh news from enrichCandidate,
+    // this pass covers the rest. Time-boxed (15s) and capped so the
+    // scan stays inside the Worker's budget; tickers past the cap or
+    // the budget keep the previous snapshot's headline (carried over
+    // in the store step below) instead of losing it. fetchLatestNews
+    // caches 10 minutes, so a 5-minute scan cadence mostly reuses it.
+    const NEWS_MAX_PER_SCAN = 140;
+    const NEWS_BUDGET_MS = 15_000;
+    const NEWS_CONCURRENCY = 8;
+    const newsStartedAt = Date.now();
+    const newsMap = new Map<string, { title: string; url: string; at: Date } | null>();
+    const newsTargets = screened.filter((s) => !enrichMap.has(s.r.ticker)).slice(0, NEWS_MAX_PER_SCAN);
+    for (let i = 0; i < newsTargets.length; i += NEWS_CONCURRENCY) {
+      if (Date.now() - newsStartedAt > NEWS_BUDGET_MS || Date.now() > enrichDeadline) break;
+      const chunk = newsTargets.slice(i, i + NEWS_CONCURRENCY);
+      const done = await raceDeadline(
+        Promise.all(
+          chunk.map(async (s) => {
             try {
-              enrichMap.set(s.r.ticker, await enrichCandidate(s.r));
+              newsMap.set(s.r.ticker, await fetchLatestNews(s.r.ticker));
             } catch {
-              // One candidate's quote/news failure never fails the scan;
-              // it keeps EMPTY_PILLARS (unchecked, never passed).
+              // Keep the previous headline (carried over below).
             }
           }),
-      ),
-      enrichDeadline,
-    );
-  }
-
-  // News for the whole ranking (Dec 7): every gainer's latest
-  // headline, up to 140 per scan in Webull's order — the pillar
-  // candidates above already have fresh news from enrichCandidate,
-  // this pass covers the rest. Time-boxed (15s) and capped so the
-  // scan stays inside the Worker's budget; tickers past the cap or
-  // the budget keep the previous snapshot's headline (carried over
-  // in the store step below) instead of losing it. fetchLatestNews
-  // caches 10 minutes, so a 5-minute scan cadence mostly reuses it.
-  const NEWS_MAX_PER_SCAN = 140;
-  const NEWS_BUDGET_MS = 15_000;
-  const NEWS_CONCURRENCY = 8;
-  const newsStartedAt = Date.now();
-  const newsMap = new Map<string, { title: string; url: string; at: Date } | null>();
-  const newsTargets = screened.filter((s) => !enrichMap.has(s.r.ticker)).slice(0, NEWS_MAX_PER_SCAN);
-  for (let i = 0; i < newsTargets.length; i += NEWS_CONCURRENCY) {
-    if (Date.now() - newsStartedAt > NEWS_BUDGET_MS || Date.now() > enrichDeadline) break;
-    const chunk = newsTargets.slice(i, i + NEWS_CONCURRENCY);
-    const done = await raceDeadline(
-      Promise.all(
-        chunk.map(async (s) => {
-          try {
-            newsMap.set(s.r.ticker, await fetchLatestNews(s.r.ticker));
-          } catch {
-            // Keep the previous headline (carried over below).
-          }
-        }),
-      ),
-      enrichDeadline,
-    );
-    if (done === undefined) break;
-  }
-
-  // List 2 halal-source enrichment (Dec 3, final rule): EVERY gainer
-  // in the ranking is checked against MX, Musaffa and Zoya — List 2
-  // has no price rule (its $1-$20 limit was removed Dec 3), and List 2
-  // membership depends on nothing else, so no name is skipped for its
-  // price, business verdict or any ratio. Checks run in Webull's order
-  // (highest % gainers first), one ticker at a time with a pause
-  // (the sources rate-limit bursts), capped per scan; the every-
-  // minute scan cadence plus the 7-day verdict cache means the
-  // whole ranking is covered within a few scans and stays covered.
-  // Names beyond the cap keep the previous snapshot's verdicts
-  // rather than losing them. (prevSourceMap was loaded above, before
-  // the pillar enrichment.)
-  const sourceCandidates = screened
-    .filter((s) => {
-      const prev = prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES;
-      return HALAL_SOURCES.some(({ key }) => sourceNeedsCheck(storedSource(prev, key)));
-    })
-    .slice(0, HALAL_MAX_PER_SCAN);
-  const sourceMap = new Map<string, StoredSourceFields>();
-  // 4 tickers in flight (Dec 4): the old one-at-a-time loop with a
-  // 350ms pause took ~2s per ticker (Musaffa alone answers in ~1.6s)
-  // — 30 tickers ≈ a minute, past the Worker's response limit, which
-  // is why the manual Refresh timed out. Four in flight keeps each
-  // source at ~2 req/s with a 200ms pause between chunks, and the
-  // 10-min 403/429 backoff in fetchSourceVerdict is untouched. One
-  // ticker's failure never fails the scan — its previous verdicts
-  // stand and the next scan retries it.
-  const HALAL_SCAN_CONCURRENCY = 4;
-  for (let i = 0; i < sourceCandidates.length; i += HALAL_SCAN_CONCURRENCY) {
-    if (Date.now() > enrichDeadline) break;
-    const chunk = sourceCandidates.slice(i, i + HALAL_SCAN_CONCURRENCY);
-    const done = await raceDeadline(
-      Promise.all(
-        chunk.map(async (s) => {
-          try {
-            sourceMap.set(
-              s.r.ticker,
-              await checkHalalSources(s.r.ticker, prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
-            );
-          } catch {
-            // Keep the previous verdicts for this ticker.
-          }
-        }),
-      ),
-      enrichDeadline,
-    );
-    if (done === undefined) break;
-    if (i + HALAL_SCAN_CONCURRENCY < sourceCandidates.length) {
-      await new Promise((resolve) => setTimeout(resolve, 200));
+        ),
+        enrichDeadline,
+      );
+      if (done === undefined) break;
     }
-  }
 
-  // Merge enrichment over the core rows (same precedence as before)
-  // and write back ONLY the rows enrichment actually changed —
-  // a re-check that returns the same verdicts costs no D1 write.
-  // Headline precedence: pillar enrichment (freshest) > this scan's
-  // news pass > the previous snapshot's headline (already carried
-  // into the core row). A fresh "no headline found" never erases a
-  // stored one.
-  const mergedRows: CleanRow[] = coreRows.map((c) => {
-    const enriched = enrichMap.get(c.ticker);
-    const fetched = newsMap.get(c.ticker);
-    const news =
-      enriched?.newsTitle != null
-        ? { newsTitle: enriched.newsTitle, newsUrl: enriched.newsUrl, newsAt: enriched.newsAt }
-        : fetched != null
-          ? { newsTitle: fetched.title, newsUrl: fetched.url, newsAt: fetched.at }
-          : { newsTitle: c.newsTitle, newsUrl: c.newsUrl, newsAt: c.newsAt };
-    const sources = sourceMap.get(c.ticker) ?? {
-      mxStatus: c.mxStatus,
-      mxAt: c.mxAt,
-      musaffaStatus: c.musaffaStatus,
-      musaffaAt: c.musaffaAt,
-      zoyaStatus: c.zoyaStatus,
-      zoyaAt: c.zoyaAt,
-    };
-    return {
-      ...c,
-      ...(enriched ?? EMPTY_PILLARS),
-      ...news,
-      ...sources,
-    };
-  });
-  const changedRows = mergedRows.filter((m, i) => enrichmentChanged(coreRows[i]!, m));
-  await updateSnapshotRows(db, changedRows);
+    // List 2 halal-source enrichment (Dec 3, final rule): EVERY gainer
+    // in the ranking is checked against MX, Musaffa and Zoya — List 2
+    // has no price rule (its $1-$20 limit was removed Dec 3), and List 2
+    // membership depends on nothing else, so no name is skipped for its
+    // price, business verdict or any ratio. Checks run in Webull's order
+    // (highest % gainers first), one ticker at a time with a pause
+    // (the sources rate-limit bursts), capped per scan; the every-
+    // minute scan cadence plus the 7-day verdict cache means the
+    // whole ranking is covered within a few scans and stays covered.
+    // Names beyond the cap keep the previous snapshot's verdicts
+    // rather than losing them. (prevSourceMap was loaded above, before
+    // the pillar enrichment.)
+    const sourceCandidates = screened
+      .filter((s) => {
+        const prev = prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES;
+        return HALAL_SOURCES.some(({ key }) => sourceNeedsCheck(storedSource(prev, key)));
+      })
+      .slice(0, HALAL_MAX_PER_SCAN);
+    const sourceMap = new Map<string, StoredSourceFields>();
+    // 4 tickers in flight (Dec 4): the old one-at-a-time loop with a
+    // 350ms pause took ~2s per ticker (Musaffa alone answers in ~1.6s)
+    // — 30 tickers ≈ a minute, past the Worker's response limit, which
+    // is why the manual Refresh timed out. Four in flight keeps each
+    // source at ~2 req/s with a 200ms pause between chunks, and the
+    // 10-min 403/429 backoff in fetchSourceVerdict is untouched. One
+    // ticker's failure never fails the scan — its previous verdicts
+    // stand and the next scan retries it.
+    const HALAL_SCAN_CONCURRENCY = 4;
+    for (let i = 0; i < sourceCandidates.length; i += HALAL_SCAN_CONCURRENCY) {
+      if (Date.now() > enrichDeadline) break;
+      const chunk = sourceCandidates.slice(i, i + HALAL_SCAN_CONCURRENCY);
+      const done = await raceDeadline(
+        Promise.all(
+          chunk.map(async (s) => {
+            try {
+              sourceMap.set(
+                s.r.ticker,
+                await checkHalalSources(s.r.ticker, prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
+              );
+            } catch {
+              // Keep the previous verdicts for this ticker.
+            }
+          }),
+        ),
+        enrichDeadline,
+      );
+      if (done === undefined) break;
+      if (i + HALAL_SCAN_CONCURRENCY < sourceCandidates.length) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
+
+    // Merge enrichment over the core rows (same precedence as before)
+    // and write back ONLY the rows enrichment actually changed —
+    // a re-check that returns the same verdicts costs no D1 write.
+    // Headline precedence: pillar enrichment (freshest) > this scan's
+    // news pass > the previous snapshot's headline (already carried
+    // into the core row). A fresh "no headline found" never erases a
+    // stored one.
+    const mergedRows: CleanRow[] = coreRows.map((c) => {
+      const enriched = enrichMap.get(c.ticker);
+      const fetched = newsMap.get(c.ticker);
+      const news =
+        enriched?.newsTitle != null
+          ? { newsTitle: enriched.newsTitle, newsUrl: enriched.newsUrl, newsAt: enriched.newsAt }
+          : fetched != null
+            ? { newsTitle: fetched.title, newsUrl: fetched.url, newsAt: fetched.at }
+            : { newsTitle: c.newsTitle, newsUrl: c.newsUrl, newsAt: c.newsAt };
+      const sources = sourceMap.get(c.ticker) ?? {
+        mxStatus: c.mxStatus,
+        mxAt: c.mxAt,
+        musaffaStatus: c.musaffaStatus,
+        musaffaAt: c.musaffaAt,
+        zoyaStatus: c.zoyaStatus,
+        zoyaAt: c.zoyaAt,
+      };
+      return {
+        ...c,
+        ...(enriched ?? EMPTY_PILLARS),
+        ...news,
+        ...sources,
+      };
+    });
+    const changedRows = mergedRows.filter((m, i) => enrichmentChanged(coreRows[i]!, m));
+    await updateSnapshotRows(db, changedRows);
+  } catch (e) {
+    // Diagnostic (Dec 7): the core snapshot is already stored
+    // at this point, so an enrichment failure only costs the
+    // fresh pillars/news/verdicts — but it is still recorded.
+    await recordScanDiag(db, "enrichment", scanErrorMessage(e));
+    throw e;
+  }
+  // The scan stored a fresh snapshot: record success so the
+  // diagnostic distinguishes "ran and stored" from "never ran".
+  await recordScanDiag(db, "ok", `stored ${coreRows.length} rows`);
   return { totalInRange, stored: coreRows.length };
 }
 
@@ -3330,6 +3398,37 @@ export const Actions: Record<string, ActionDef> = {
         timeframe: args.timeframe,
         candles,
         asOf: candles.length > 0 ? new Date().toISOString() : null,
+      };
+    },
+  }),
+
+  getScanDiag: ({
+    description:
+      "Diagnostic (Dec 7): where the last full scan failed — or that it succeeded — plus the stored snapshot's asOf, for comparison. The scan records its step + error message in the single-row scan_diag table (migration 0012) because the Worker's logs are not reachable (logpush off, no tail consumer). Read-only, returns no secrets, no API_TOKEN gate. step is one of: webull_ranking, business_map, d1_reads, core_store, enrichment, ok. A missing/empty row (all nulls) means no scan has recorded anything since the migration was applied — and a stale scanAsOf with no fresh row means the scan never ran or was killed before it could record.",
+    request: z.object({}),
+    response: z.object({
+      step: z.string().nullable(),
+      error: z.string().nullable(),
+      at: z.string().nullable(),
+      scanAsOf: z.string().nullable(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db;
+      // The diag table exists only after migration 0012 is applied;
+      // until then this read fails and the diagnostic is simply empty.
+      let diag: (typeof schema.scanDiag.$inferSelect) | undefined;
+      try {
+        diag = (await db.select().from(schema.scanDiag).limit(1))[0];
+      } catch {
+        diag = undefined;
+      }
+      const metaRows = await db.select().from(schema.scanMeta).limit(1);
+      const meta = metaRows[0];
+      return {
+        step: diag?.step ?? null,
+        error: diag?.error ?? null,
+        at: diag ? diag.at.toISOString() : null,
+        scanAsOf: meta ? meta.asOf.toISOString() : null,
       };
     },
   }),
