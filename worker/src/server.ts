@@ -201,6 +201,7 @@ const SEED_HARAM_BUSINESS: Record<string, string> = {
   MO: "Tobacco (Altria)",
   PM: "Tobacco (Philip Morris)",
   BTI: "Tobacco (British American Tobacco)",
+  JBS: "Pork processing — JBS",
   PENN: "Casinos — gambling (PENN Entertainment)",
   DKNG: "Sports betting — gambling (DraftKings)",
   FLUT: "Sports betting — gambling (Flutter)",
@@ -291,6 +292,14 @@ export function classifyBusiness(
       reason: "Beverage company — the screen can't tell soda from alcohol; check it, then mark it clean or haram",
     };
   }
+  // Generic meat business: can't tell pork-free from pork, so it is
+  // NOT verified clean (user, Dec 7 — this is what caught JBS).
+  if (ind === "Meat/Poultry/Fish" || /\bmeat\b/i.test(ind)) {
+    return {
+      status: "unknown",
+      reason: "Meat business — can't verify pork-free; check it, then mark it clean or haram",
+    };
+  }
   if (!ind) {
     return { status: "unknown", reason: "Business not listed in the screener — verify it yourself before trading" };
   }
@@ -345,6 +354,7 @@ type ScanRowOut = {
   newsTitle: string | null;
   newsUrl: string | null;
   newsAt: string | null;
+  newsRating: NewsRating | null;
   pillarsPassed: number;
   // List 2 (user, Dec 3, final rule): the stock is in Webull's Top
   // Gainers ranking (all prices) AND halal in ANY of Muslim Xchange,
@@ -392,6 +402,7 @@ const scanRowOut = z.object({
   newsTitle: z.string().nullable(),
   newsUrl: z.string().nullable(),
   newsAt: z.string().nullable(),
+  newsRating: z.enum(["up", "down", "neutral"]).nullable(),
   pillarsPassed: z.number(),
   mxStatus: z.enum(["compliant", "not_compliant", "doubtful", "unknown"]),
   mxAt: z.string().nullable(),
@@ -446,6 +457,7 @@ type CleanRow = Omit<
   | "newsTitle"
   | "newsUrl"
   | "newsAt"
+  | "newsRating"
 > &
   PillarFields &
   StoredSourceFields & { nasdaqPath: string };
@@ -532,6 +544,90 @@ const PILLAR_GAIN_REGULAR = 10;
 const PILLAR_GAIN_PREMARKET = 2;
 const PILLAR_MAX_CANDIDATES = 30;
 
+// ---------- Options Opportunities (Dec 6-7) ----------
+//
+// Webull's own Options Opportunities screener, equities only — the
+// same public quotes-gw host as the ranking. Verified live Dec 7:
+//   GET https://quotes-gw.webullfintech.com/api/wlas/option/rank/list
+//       ?regionId=6&rankType=totalVolume|totalPosition
+//       &cryptoLocal=na_other&pageIndex=1&pageSize=50
+// No auth, no key — a plain GET returns 200. rankType totalVolume =
+// the Equities (Vol) tab, totalPosition = the Equities (OI) tab.
+// Each entry: ticker{ symbol, name, close, change, changeRatio },
+// values{ price, change, changeRatio, volume (total option volume),
+// position (total open interest), positionCallPutRatio (OI P/C),
+// volumeCallPutRatio }. All numbers are strings; changeRatio is a
+// fraction. latestUpdateTime (ms epoch) is Webull's data-as-of —
+// the free tier is ~15-min delayed (hasOpraPermission: false).
+// Screenshot-verified Dec 6: OI tab NVDA $138.81 −7.81% OI 20.28M
+// P/C 0.83, INTC 6.9M/0.76, SPCX 5.72M/0.98, AAPL 4.83M/0.89.
+const WEBULL_OPTION_RANK_URL = "https://quotes-gw.webullfintech.com/api/wlas/option/rank/list";
+export type OptionRankType = "totalVolume" | "totalPosition";
+
+export type OptionRankEntry = {
+  tickerId: number;
+  symbol: string;
+  name: string;
+  price: number;
+  change: number;
+  pctChange: number;
+  volume: number;
+  openInterest: number;
+  pcRatio: number | null;
+};
+
+/** Parse one option-rank page into entries + Webull's data-as-of.
+ * Pure — unit-tested. Rank order is the array order (descending). */
+export function parseOptionRankData(json: unknown): {
+  entries: OptionRankEntry[];
+  latestUpdateTime: number | null;
+} {
+  const root = (json ?? {}) as { data?: unknown; latestUpdateTime?: unknown };
+  const latestUpdateTime = typeof root.latestUpdateTime === "number" ? root.latestUpdateTime : null;
+  const entries: OptionRankEntry[] = [];
+  const data = Array.isArray(root.data) ? root.data : [];
+  for (const item of data) {
+    const it = item as { ticker?: Record<string, unknown>; values?: Record<string, unknown> };
+    const t = it?.ticker ?? {};
+    const v = it?.values ?? {};
+    const symbol = typeof t.symbol === "string" ? t.symbol.trim().toUpperCase() : "";
+    if (!symbol) continue;
+    const price = Number(v.price ?? t.close);
+    const change = Number(v.change ?? t.change);
+    const ratio = Number(v.changeRatio ?? t.changeRatio);
+    const volume = Number(v.volume);
+    const position = Number(v.position);
+    if (!Number.isFinite(price) || !Number.isFinite(ratio)) continue;
+    const pc = Number(v.positionCallPutRatio);
+    entries.push({
+      tickerId: typeof t.tickerId === "number" ? t.tickerId : 0,
+      symbol,
+      name: typeof t.name === "string" ? t.name.trim() : symbol,
+      price,
+      change: Number.isFinite(change) ? change : 0,
+      pctChange: ratio * 100,
+      volume: Number.isFinite(volume) && volume > 0 ? volume : 0,
+      openInterest: Number.isFinite(position) && position > 0 ? position : 0,
+      pcRatio: Number.isFinite(pc) ? pc : null,
+    });
+  }
+  return { entries, latestUpdateTime };
+}
+
+async function fetchWebullOptionRank(
+  rankType: OptionRankType,
+  pageIndex: number,
+  timeoutMs = 15_000,
+): Promise<{ entries: OptionRankEntry[]; latestUpdateTime: number | null }> {
+  const url = `${WEBULL_OPTION_RANK_URL}?regionId=6&rankType=${rankType}&cryptoLocal=na_other&pageIndex=${pageIndex}&pageSize=50`;
+  const res = await fetch(url, {
+    headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`Webull option rank returned ${res.status}`);
+  return parseOptionRankData(await res.json());
+}
+
 function pillarGainThreshold(rankType: string): number {
   return rankType === "preMarket" ? PILLAR_GAIN_PREMARKET : PILLAR_GAIN_REGULAR;
 }
@@ -609,6 +705,34 @@ function xmlUnescape(s: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&#0?39;/g, "'")
     .trim();
+}
+
+export type NewsRating = "up" | "down" | "neutral";
+
+// Rate a headline UP / DOWN / NEUTRAL: up if it reads good for the
+// stock going up, down if negative, neutral if neither. Word-boundary
+// keyword match on the headline text only — the rating NEVER changes
+// any list rule; it only drives the HOT tag / fire sticker display.
+const NEWS_UP_RES: RegExp[] = [
+  /\b(surge[sd]?|soar[sed]?|jump[sed]?|rally|rallies|rallied|rocket[sed]?|skyrocket[sed]?|climb[sed]?|gain[sed]?|rise[sed]?|rising|up [0-9])/i,
+  /\b(beat[se]?|beats|beating|exceed[sed]?|tops?|topped|outperform[sed]?|strong|record|all-time high)\b/i,
+  /\b(approv(al|ed|es)?|clearance|clear[sed]?|green ?light|deal|partnership|contract|wins?|won|award[sed]?)\b/i,
+  /\b(breakthrough|launch(es|ed)?|unveil[sed]?|upgrade[sed]?|upgraded|raises? guidance|price target (raised|hiked|lifted)|buy rating|bullish|growth)\b/i,
+  /\b(fda approval|earnings beat|revenue beat|profit (jump|surge)|shares (rise|climb|jump|soar))\b/i,
+];
+const NEWS_DOWN_RES: RegExp[] = [
+  /\b(fall[se]?|fell|drop[sed]?|plunge[sd]?|tumble[sd]?|sink[se]?|sank|slump[sed]?|crash(ed|es)?|sell-?off|decline[sd]?|down [0-9])/i,
+  /\b(miss(es|ed|ing)?|disappoint(ing|s|ed)?|weak|weaker|cut[se]?|slashed|slash(ed|es)?|warn(ing|s|ed)?|lower(s|ed)? guidance)\b/i,
+  /\b(downgrade[sd]?|downgraded|underperform|sell rating|bearish|loss(es)?|losing|bankrupt(cy)?|delist(ing|ed)?)\b/i,
+  /\b(investigat(e|ion|ed)|probe|fraud|lawsuit|sued|sues|recall(ed|s)?|delay(ed|s)?|halt(ed|s)?|sec (charge|probe|investigat))\b/i,
+];
+export function rateNews(title: string | null | undefined): NewsRating {
+  if (!title) return "neutral";
+  const up = NEWS_UP_RES.some((re) => re.test(title));
+  const down = NEWS_DOWN_RES.some((re) => re.test(title));
+  if (up && !down) return "up";
+  if (down && !up) return "down";
+  return "neutral";
 }
 
 /** Newest headline for the ticker from Google News RSS (real publisher
@@ -1056,6 +1180,16 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
       } as StoredSourceFields,
     ]),
   );
+  // Previous snapshot's headlines, for carry-over when a ticker
+  // gets no fresh headline on this scan (past the news cap/budget,
+  // or Google answered nothing) — same stand-in rule as the
+  // source verdicts above.
+  const prevNewsMap = new Map(
+    prevRows.map((r) => [
+      r.ticker,
+      { newsTitle: r.newsTitle, newsUrl: r.newsUrl, newsAt: r.newsAt },
+    ]),
+  );
 
   // 5 Pillars enrichment: only $2-$20 names already past the session's
   // gain threshold that pass one of the two halal rules can qualify —
@@ -1089,6 +1223,34 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
         }
       }),
   );
+
+  // News for the whole ranking (Dec 7): every gainer's latest
+  // headline, up to 140 per scan in Webull's order — the pillar
+  // candidates above already have fresh news from enrichCandidate,
+  // this pass covers the rest. Time-boxed (15s) and capped so the
+  // scan stays inside the Worker's budget; tickers past the cap or
+  // the budget keep the previous snapshot's headline (carried over
+  // in the store step below) instead of losing it. fetchLatestNews
+  // caches 10 minutes, so a 5-minute scan cadence mostly reuses it.
+  const NEWS_MAX_PER_SCAN = 140;
+  const NEWS_BUDGET_MS = 15_000;
+  const NEWS_CONCURRENCY = 8;
+  const newsStartedAt = Date.now();
+  const newsMap = new Map<string, { title: string; url: string; at: Date } | null>();
+  const newsTargets = screened.filter((s) => !enrichMap.has(s.r.ticker)).slice(0, NEWS_MAX_PER_SCAN);
+  for (let i = 0; i < newsTargets.length; i += NEWS_CONCURRENCY) {
+    if (Date.now() - newsStartedAt > NEWS_BUDGET_MS) break;
+    const chunk = newsTargets.slice(i, i + NEWS_CONCURRENCY);
+    await Promise.all(
+      chunk.map(async (s) => {
+        try {
+          newsMap.set(s.r.ticker, await fetchLatestNews(s.r.ticker));
+        } catch {
+          // Keep the previous headline (carried over below).
+        }
+      }),
+    );
+  }
 
   // List 2 halal-source enrichment (Dec 3, final rule): EVERY gainer
   // in the ranking is checked against MX, Musaffa and Zoya — List 2
@@ -1137,22 +1299,36 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
     }
   }
 
-  const top: CleanRow[] = screened.map((s) => ({
-    ticker: s.r.ticker,
-    name: s.r.name,
-    price: s.r.price,
-    change: s.r.change,
-    pctChange: s.r.pctChange,
-    volume: s.r.volume,
-    marketCap: s.r.marketCap,
-    nasdaqPath: s.r.nasdaqPath,
-    sector: s.sector,
-    industry: s.industry,
-    businessStatus: s.businessStatus,
-    businessReason: s.businessReason,
-    ...(enrichMap.get(s.r.ticker) ?? EMPTY_PILLARS),
-    ...(sourceMap.get(s.r.ticker) ?? prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
-  }));
+  const top: CleanRow[] = screened.map((s) => {
+    // Headline precedence: pillar enrichment (freshest) > this
+    // scan's news pass > the previous snapshot's headline. A fresh
+    // "no headline found" never erases a stored one.
+    const enriched = enrichMap.get(s.r.ticker);
+    const fetched = newsMap.get(s.r.ticker);
+    const news =
+      enriched?.newsTitle != null
+        ? { newsTitle: enriched.newsTitle, newsUrl: enriched.newsUrl, newsAt: enriched.newsAt }
+        : fetched != null
+          ? { newsTitle: fetched.title, newsUrl: fetched.url, newsAt: fetched.at }
+          : (prevNewsMap.get(s.r.ticker) ?? { newsTitle: null, newsUrl: null, newsAt: null });
+    return {
+      ticker: s.r.ticker,
+      name: s.r.name,
+      price: s.r.price,
+      change: s.r.change,
+      pctChange: s.r.pctChange,
+      volume: s.r.volume,
+      marketCap: s.r.marketCap,
+      nasdaqPath: s.r.nasdaqPath,
+      sector: s.sector,
+      industry: s.industry,
+      businessStatus: s.businessStatus,
+      businessReason: s.businessReason,
+      ...(enriched ?? EMPTY_PILLARS),
+      ...news,
+      ...(sourceMap.get(s.r.ticker) ?? prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
+    };
+  });
 
   // Store the snapshot. Upserts — one write per row — instead of the
   // old delete-all + insert-all (~400 writes per scan: 200 deletes +
@@ -1513,6 +1689,7 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
   const starSet = new Set(snap.starredTickers);
   const gainThreshold = pillarGainThreshold(snap.source);
   const nowMs = Date.now();
+  const overrideMap = new Map(snap.overrides.map((o) => [o.ticker, { status: o.status, reason: o.reason }]));
   const toOut = (r: SnapshotRow): ScanRowOut => {
     const l2 = list2VerdictFor({
       mxStatus: toSourceStatus(r.mxStatus),
@@ -1522,6 +1699,14 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
       zoyaStatus: toSourceStatus(r.zoyaStatus),
       zoyaAt: r.zoyaAt,
     });
+    // READ-TIME RE-SCREEN (user, Dec 7 — the JBS fix): the business
+    // verdict is re-run over EVERY stored row on every read from the
+    // row's own sector/industry/name + the user's overrides, instead
+    // of trusting the verdict stored at scan time. A name whose rule
+    // changed after it was stored (JBS: pork processor, stored
+    // 'clean' before the meat rule) is filtered out immediately,
+    // with no new scan needed. Overrides still win either way.
+    const screened = classifyBusiness(r.ticker, r.name, r.sector, r.industry, overrideMap.get(r.ticker));
     const out: ScanRowOut = {
       ticker: r.ticker,
       name: r.name,
@@ -1533,8 +1718,8 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
       nasdaqUrl: `https://www.nasdaq.com${r.nasdaqPath}`,
       sector: r.sector,
       industry: r.industry,
-      businessStatus: toBusinessStatus(r.businessStatus),
-      businessReason: r.businessReason,
+      businessStatus: screened.status,
+      businessReason: screened.reason,
       inHalalList: halalSet.has(r.ticker),
       starred: starSet.has(r.ticker),
       avgVol: r.avgVol,
@@ -1543,6 +1728,7 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
       newsTitle: r.newsTitle,
       newsUrl: r.newsUrl,
       newsAt: r.newsAt ? r.newsAt.toISOString() : null,
+      newsRating: r.newsTitle ? rateNews(r.newsTitle) : null,
       pillarsPassed: 0,
       mxStatus: toSourceStatus(r.mxStatus),
       mxAt: r.mxAt ? r.mxAt.toISOString() : null,
@@ -1680,6 +1866,36 @@ const sweepResponse = z.object({
   list2HalalCount: z.number(),
   list2OutCount: z.number(),
   list2CheckCount: z.number(),
+});
+
+// One row of Webull's Options Opportunities equities ranking.
+const optionRowOut = z.object({
+  ticker: z.string(),
+  name: z.string(),
+  rank: z.number(),
+  price: z.number(),
+  change: z.number(),
+  pctChange: z.number(),
+  volume: z.number(),
+  openInterest: z.number(),
+  pcRatio: z.number().nullable(),
+  businessStatus: z.enum(["clean", "haram", "unknown"]),
+  businessReason: z.string(),
+  newsTitle: z.string().nullable(),
+  newsUrl: z.string().nullable(),
+  newsAt: z.string().nullable(),
+  newsRating: z.enum(["up", "down", "neutral"]).nullable(),
+  halalSources: z.array(z.enum(["MX", "Musaffa", "Zoya"])),
+  list2Verdict: z.enum(["halal", "out", "check"]),
+  list2Reason: z.string(),
+});
+
+const optionsResponse = z.object({
+  asOf: z.string().nullable(),
+  volAsOf: z.string().nullable(),
+  oiAsOf: z.string().nullable(),
+  vol: z.array(optionRowOut),
+  oi: z.array(optionRowOut),
 });
 
 
@@ -2317,6 +2533,100 @@ async function runManualScanInBackground(ctx: Ctx): Promise<void> {
   }
 }
 
+// ---------- Options Opportunities (Dec 6-7) ----------
+
+/** Build the Options Opportunities response: both equities rankings
+ * (Vol + OI, pages 1-2 = up to 100 each), every ranked ticker, each
+ * row screened the same way as the main lists — the business-only
+ * screen from the Nasdaq map + the user's overrides, and the List 2
+ * verdict from the stored MX / Musaffa / Zoya verdicts for that
+ * ticker. A ticker outside the stored Top Gainers ranking has no
+ * stored verdicts and reads "check", never halal. Headlines come
+ * from the stored scan the same way. A read, not a mutation: no D1
+ * writes. One rank fetch failing returns that list empty rather
+ * than failing the whole call. */
+async function fetchOptionsDashboard(ctx: Ctx): Promise<z.infer<typeof optionsResponse>> {
+  const db = ctx.db;
+  const [overrideRows, storedRows] = await Promise.all([
+    db.select().from(schema.businessOverrides),
+    db.select().from(schema.scanRows).limit(MAX_STORED_ROWS),
+  ]);
+  const overrideMap = new Map(overrideRows.map((o) => [o.ticker, { status: o.status, reason: o.reason }]));
+  const storedByTicker = new Map(storedRows.map((r) => [r.ticker, r]));
+  let bizMap = new Map<string, BizInfo>();
+  try {
+    bizMap = await fetchBusinessMap();
+  } catch {
+    bizMap = new Map();
+  }
+  const toRows = (entries: OptionRankEntry[]): z.infer<typeof optionRowOut>[] =>
+    entries.map((e, i) => {
+      const stored = storedByTicker.get(e.symbol);
+      const biz = bizMap.get(e.symbol) ?? { sector: stored?.sector ?? "", industry: stored?.industry ?? "" };
+      const verdict = classifyBusiness(e.symbol, e.name, biz.sector, biz.industry, overrideMap.get(e.symbol));
+      const sources: StoredSourceFields = stored
+        ? {
+            mxStatus: toSourceStatus(stored.mxStatus),
+            mxAt: stored.mxAt,
+            musaffaStatus: toSourceStatus(stored.musaffaStatus),
+            musaffaAt: stored.musaffaAt,
+            zoyaStatus: toSourceStatus(stored.zoyaStatus),
+            zoyaAt: stored.zoyaAt,
+          }
+        : EMPTY_SOURCES;
+      const l2 = list2VerdictFor(sources);
+      return {
+        ticker: e.symbol,
+        name: e.name,
+        rank: i + 1,
+        price: e.price,
+        change: e.change,
+        pctChange: e.pctChange,
+        volume: e.volume,
+        openInterest: e.openInterest,
+        pcRatio: e.pcRatio,
+        businessStatus: verdict.status,
+        businessReason: verdict.reason,
+        newsTitle: stored?.newsTitle ?? null,
+        newsUrl: stored?.newsUrl ?? null,
+        newsAt: stored?.newsAt ? stored.newsAt.toISOString() : null,
+        newsRating: stored?.newsTitle ? rateNews(stored.newsTitle) : null,
+        halalSources: l2.halalSources,
+        list2Verdict: l2.verdict,
+        list2Reason: l2.reason,
+      };
+    });
+  const fetchRank = async (rankType: OptionRankType) => {
+    const pages = await Promise.allSettled([
+      fetchWebullOptionRank(rankType, 1),
+      fetchWebullOptionRank(rankType, 2),
+    ]);
+    const seen = new Set<string>();
+    const entries: OptionRankEntry[] = [];
+    let latest: number | null = null;
+    for (const p of pages) {
+      if (p.status !== "fulfilled") continue;
+      if (p.value.latestUpdateTime != null) {
+        latest = latest == null ? p.value.latestUpdateTime : Math.max(latest, p.value.latestUpdateTime);
+      }
+      for (const e of p.value.entries) {
+        if (seen.has(e.symbol)) continue;
+        seen.add(e.symbol);
+        entries.push(e);
+      }
+    }
+    return { entries, latestUpdateTime: latest };
+  };
+  const [vol, oi] = await Promise.all([fetchRank("totalVolume"), fetchRank("totalPosition")]);
+  return {
+    asOf: new Date().toISOString(),
+    volAsOf: vol.latestUpdateTime != null ? new Date(vol.latestUpdateTime).toISOString() : null,
+    oiAsOf: oi.latestUpdateTime != null ? new Date(oi.latestUpdateTime).toISOString() : null,
+    vol: toRows(vol.entries),
+    oi: toRows(oi.entries),
+  };
+}
+
 // ---------- actions ----------
 
 // Plain action table (replaces the Muse defineAction() wrapper).
@@ -2642,6 +2952,10 @@ export const Actions: Record<string, ActionDef> = {
       halalSources: z.array(z.enum(["MX", "Musaffa", "Zoya"])),
       list2Verdict: z.enum(["halal", "out", "check"]),
       list2Reason: z.string(),
+      newsTitle: z.string().nullable(),
+      newsUrl: z.string().nullable(),
+      newsAt: z.string().nullable(),
+      newsRating: z.enum(["up", "down", "neutral"]).nullable(),
     }),
     async handler(ctx, args) {
       const ticker = args.ticker.toUpperCase();
@@ -2659,12 +2973,18 @@ export const Actions: Record<string, ActionDef> = {
         industry: "",
       };
       if (stored) {
-        business = {
-          status: toBusinessStatus(stored.businessStatus),
-          reason: stored.businessReason,
-          sector: stored.sector,
-          industry: stored.industry,
-        };
+        // Read-time re-screen (Dec 7): the stored verdict is never
+        // trusted — a rule change (e.g. the meat rule catching JBS)
+        // applies the moment the sheet opens, no new scan needed.
+        const ov = overrideRows[0];
+        const verdict = classifyBusiness(
+          ticker,
+          stored.name,
+          stored.sector,
+          stored.industry,
+          ov ? { status: ov.status, reason: ov.reason } : undefined,
+        );
+        business = { status: verdict.status, reason: verdict.reason, sector: stored.sector, industry: stored.industry };
       } else {
         try {
           const map = await fetchBusinessMap();
@@ -2712,6 +3032,10 @@ export const Actions: Record<string, ActionDef> = {
         list2Reason: stored
           ? l2.reason
           : "Not in the latest Webull Top Gainers scan — not checked on MX, Musaffa or Zoya yet",
+        newsTitle: stored?.newsTitle ?? null,
+        newsUrl: stored?.newsUrl ?? null,
+        newsAt: stored?.newsAt ? stored.newsAt.toISOString() : null,
+        newsRating: stored?.newsTitle ? rateNews(stored.newsTitle) : null,
       };
 
       // Exchange from the Nasdaq quote API so the Webull link lands on
@@ -2799,6 +3123,20 @@ export const Actions: Record<string, ActionDef> = {
         webullUrl,
         ...bizOut,
       };
+    },
+  }),
+
+  getOptions: ({
+    description:
+      "Webull's Options Opportunities equities rankings — Equities (Vol) and Equities (OI) — from Webull's public option rank endpoint (no key; free tier, ~15-min delayed, Webull's data-as-of in volAsOf/oiAsOf). Every ranked ticker in both lists, each row screened the same way as the main lists (business-only screen + MX / Musaffa / Zoya verdict). A read — no D1 writes, no trading.",
+    request: z.object({}),
+    response: optionsResponse,
+    async handler(ctx): Promise<z.infer<typeof optionsResponse>> {
+      try {
+        return await fetchOptionsDashboard(ctx);
+      } catch {
+        return { asOf: null, volAsOf: null, oiAsOf: null, vol: [], oi: [] };
+      }
     },
   }),
 

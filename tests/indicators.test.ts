@@ -4,7 +4,7 @@
 // No network, no DOM: these prove the EMA/VWAP math themselves.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyTickToCandles, bucketFor, emaSeries, mergeSeedCandles, sortDedupeCandles, vwapSeries } from "../build-test/indicators.mjs";
+import { applyTickToCandles, bucketFor, emaSeries, mergeSeedCandles, preMarketHighLow, sortDedupeCandles, vwapSeries } from "../build-test/indicators.mjs";
 
 const approx = (a: number | null, b: number, eps = 1e-9) => {
   assert.ok(a !== null && Math.abs(a - b) < eps, `expected ${b}, got ${a}`);
@@ -129,4 +129,27 @@ test("FIX 4: sortDedupeCandles gives strictly ascending, unique times for setDat
     { time: 110, open: 2, high: 2, low: 2, close: 2, volume: 2 },
   ];
   assert.deepEqual(sortDedupeCandles(sorted), sorted);
+});
+
+test("pre-market high/low: only candles before 9:30 AM ET on the latest candle's day", () => {
+  // Monday 2026-12-07, EST (UTC-5): 08:00 ET = 1796648400,
+  // 08:30 = 1796650200, 09:29 = 1796653740, 09:30 = 1796653800,
+  // 10:00 = 1796655600.
+  const pm = preMarketHighLow([
+    { time: 1796648400, open: 100, high: 102, low: 99, close: 101, volume: 100 },
+    { time: 1796650200, open: 101, high: 105, low: 100, close: 104, volume: 200 },
+    { time: 1796653740, open: 104, high: 104, low: 98, close: 99, volume: 300 },
+    { time: 1796653800, open: 99, high: 110, low: 95, close: 108, volume: 400 }, // 09:30 — regular session, excluded
+    { time: 1796655600, open: 108, high: 109, low: 90, close: 107, volume: 500 }, // 10:00 — excluded
+  ]);
+  assert.deepEqual(pm, { high: 105, low: 98 });
+  // No pre-market candles yet (sheet opened after the open) -> null.
+  assert.equal(
+    preMarketHighLow([
+      { time: 1796653800, open: 99, high: 110, low: 95, close: 108, volume: 400 },
+      { time: 1796655600, open: 108, high: 109, low: 90, close: 107, volume: 500 },
+    ]),
+    null,
+  );
+  assert.equal(preMarketHighLow([]), null);
 });

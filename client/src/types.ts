@@ -29,6 +29,7 @@ export interface ScanRow {
   newsTitle: string | null;
   newsUrl: string | null;
   newsAt: string | null;
+  newsRating: "up" | "down" | "neutral" | null;
   pillarsPassed: number;
   mxStatus: SourceStatus;
   mxAt: string | null;
@@ -39,6 +40,37 @@ export interface ScanRow {
   halalSources: SourceName[];
   list2Verdict: List2Verdict;
   list2Reason: string;
+}
+
+export type OptionRankKind = "vol" | "oi";
+
+export interface OptionRow {
+  ticker: string;
+  name: string;
+  rank: number;
+  price: number;
+  change: number;
+  pctChange: number;
+  volume: number;
+  openInterest: number;
+  pcRatio: number | null;
+  businessStatus: BusinessStatus;
+  businessReason: string;
+  newsTitle: string | null;
+  newsUrl: string | null;
+  newsAt: string | null;
+  newsRating: "up" | "down" | "neutral" | null;
+  halalSources: SourceName[];
+  list2Verdict: List2Verdict;
+  list2Reason: string;
+}
+
+export interface OptionsResponse {
+  asOf: string | null;
+  volAsOf: string | null;
+  oiAsOf: string | null;
+  vol: OptionRow[];
+  oi: OptionRow[];
 }
 
 export interface BusinessOverride {
@@ -110,6 +142,10 @@ export interface TickerDetail {
   halalSources: SourceName[];
   list2Verdict: List2Verdict;
   list2Reason: string;
+  newsTitle: string | null;
+  newsUrl: string | null;
+  newsAt: string | null;
+  newsRating: "up" | "down" | "neutral" | null;
 }
 
 export interface RefreshResponse {
