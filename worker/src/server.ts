@@ -41,7 +41,7 @@
 //   (Cloudflare replacement for the Muse-only finance_ticker tool).
 
 import { z } from "zod";
-import { asc, eq, notInArray } from "drizzle-orm";
+import { asc, eq, inArray } from "drizzle-orm";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
@@ -1203,10 +1203,17 @@ async function recordScanDiag(db: Db, step: string, error: string): Promise<void
  * row upserts exceeds SQLite/D1's per-batch SQL-variable limit
  * ("D1_ERROR: too many SQL variables") and kills the whole scan at
  * the store step — that is why every scan since Dec 5 failed to
- * store and the snapshot stayed frozen. Keep every batch small
- * (25 statements is well under the limit) and run the chunks
- * sequentially. */
-const STORE_BATCH_SIZE = 25;
+ * store and the snapshot stayed frozen. The limit is ~100 bound
+ * variables per batch, and one row upsert carries 47 (24 INSERT
+ * values + 23 ON CONFLICT SET values), so at most 2 upserts fit
+ * per batch (2 x 47 = 94). Keep every batch at 2 statements and
+ * run the chunks sequentially. */
+const STORE_BATCH_SIZE = 2;
+
+/** Prune-delete chunk size (Dec 7): a DELETE with a 200-value NOT IN
+ * list is 200 variables in one statement — over the same ~100
+ * limit — so stale tickers are deleted at most 10 per statement. */
+const PRUNE_DELETE_SIZE = 10;
 
 /** Run Drizzle statements through `db.batch()` in small chunks so no
  * single batch can hit D1's per-batch SQL-variable limit. */
@@ -1216,6 +1223,26 @@ async function runBatches(db: Db, statements: BatchItem<"sqlite">[], size = STOR
     const [first, ...rest] = chunk;
     if (first) await db.batch([first, ...rest]);
   }
+}
+
+/** Delete rows that left the ranking. The old single DELETE with a
+ * 200-value NOT IN list blew the same ~100 SQL-variable limit as the
+ * upsert batch (200 variables in one statement), so the stale
+ * tickers — stored rows not in the new ranking, usually a handful —
+ * are computed from the rows actually stored and deleted in small
+ * chunks of at most PRUNE_DELETE_SIZE tickers per statement. No
+ * delete is issued when nothing is stale. */
+async function pruneStaleRows(db: Db, keepTickers: string[]): Promise<void> {
+  if (keepTickers.length === 0) return;
+  const keep = new Set(keepTickers);
+  const existing = await db.select({ ticker: schema.scanRows.ticker }).from(schema.scanRows);
+  const stale = existing.map((r) => r.ticker).filter((t) => !keep.has(t));
+  const deletes: BatchItem<"sqlite">[] = [];
+  for (let i = 0; i < stale.length; i += PRUNE_DELETE_SIZE) {
+    const chunk = stale.slice(i, i + PRUNE_DELETE_SIZE);
+    deletes.push(db.delete(schema.scanRows).where(inArray(schema.scanRows.ticker, chunk)));
+  }
+  await runBatches(db, deletes);
 }
 
 /** Store a whole snapshot. Upserts — one write per row — instead of the
@@ -1260,11 +1287,7 @@ async function storeSnapshot(
     // chunk is about to upsert.
     await db.batch([metaUpsert]);
     await runBatches(db, upserts);
-    if (keepTickers.length > 0) {
-      await db.batch([
-        db.delete(schema.scanRows).where(notInArray(schema.scanRows.ticker, keepTickers)),
-      ]);
-    }
+    await pruneStaleRows(db, keepTickers);
   } catch (e) {
     const msg = e instanceof Error ? e.message : "";
     if (/ON CONFLICT|UNIQUE constraint/i.test(msg)) {
