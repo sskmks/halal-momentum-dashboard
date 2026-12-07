@@ -57,6 +57,7 @@ export interface Env {
   DB: D1Database;
   ASSETS?: Fetcher;
   HALAL_MAX_PER_SCAN?: string;
+  SCAN_ENRICH_DEADLINE_MS?: string;
   API_TOKEN?: string;
 }
 
@@ -844,6 +845,45 @@ export function setHalalMaxPerScan(n: number) {
   if (Number.isFinite(n) && n > 0) HALAL_MAX_PER_SCAN = Math.floor(n);
 }
 
+// ---------- scan time budget (Dec 7) ----------
+//
+// Why the snapshot froze at Dec 5: the full scan did ALL of its slow
+// enrichment (5 Pillars fetches, the news pass, the MX/Musaffa/Zoya
+// checks) BEFORE the D1 write at the end, so when the enrichment ran
+// past the Worker's ~30s budget the scan was killed and nothing was
+// ever stored — the ranking, the business screen and the write were
+// all fine, they just never got reached. The scan is now two phases:
+// (1) the core snapshot — ranking + business screen — stores FIRST,
+// fast, so a fresh ranking always lands; (2) the slow enrichment
+// runs afterwards, time-boxed, and only the rows it actually changed
+// are written back. If enrichment is cut short, the fresh ranking is
+// already stored and the next scan resumes enrichment.
+const SCAN_ENRICH_DEADLINE_MS_DEFAULT = 20_000;
+let SCAN_ENRICH_DEADLINE_MS = SCAN_ENRICH_DEADLINE_MS_DEFAULT;
+/** Called by the Worker entrypoint so an env var can tune the budget. */
+export function setScanEnrichDeadlineMs(n: number) {
+  if (Number.isFinite(n) && n > 0) SCAN_ENRICH_DEADLINE_MS = Math.floor(n);
+}
+
+/** Race a promise against the scan's enrichment deadline: resolves
+ * with the promise's value if it finishes in time, or `undefined`
+ * if the deadline hits first (the promise keeps running in the
+ * background, its result discarded — enrichment is best-effort,
+ * the core snapshot is already stored). */
+function raceDeadline<T>(p: Promise<T>, deadlineMs: number): Promise<T | undefined> {
+  const left = deadlineMs - Date.now();
+  if (left <= 0) return Promise.resolve(undefined);
+  return Promise.race([
+    p,
+    new Promise<undefined>((resolve) => {
+      const t = setTimeout(() => resolve(undefined), left);
+      // Node test runs: don't let a pending deadline timer hold the
+      // process open after the test finished (Workers have no unref).
+      (t as unknown as { unref?: () => void }).unref?.();
+    }),
+  ]);
+}
+
 const EMPTY_SOURCES: StoredSourceFields = {
   mxStatus: "unknown",
   mxAt: null,
@@ -1101,7 +1141,148 @@ export function list2VerdictFor(s: StoredSourceFields): {
 }
 
 
-async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stored: number }> {
+/** Full-row values for one scan row, as stored in D1. */
+function scanRowValues(c: CleanRow) {
+  return {
+    ticker: c.ticker,
+    name: c.name,
+    price: c.price,
+    change: c.change,
+    pctChange: c.pctChange,
+    volume: c.volume,
+    marketCap: c.marketCap,
+    nasdaqPath: c.nasdaqPath,
+    sector: c.sector,
+    industry: c.industry,
+    businessStatus: c.businessStatus,
+    businessReason: c.businessReason,
+    avgVol: c.avgVol,
+    rvol: c.rvol,
+    sharesOut: c.sharesOut,
+    newsTitle: c.newsTitle,
+    newsUrl: c.newsUrl,
+    newsAt: c.newsAt,
+    mxStatus: c.mxStatus,
+    mxAt: c.mxAt,
+    musaffaStatus: c.musaffaStatus,
+    musaffaAt: c.musaffaAt,
+    zoyaStatus: c.zoyaStatus,
+    zoyaAt: c.zoyaAt,
+  };
+}
+
+/** Store a whole snapshot. Upserts — one write per row — instead of the
+ * old delete-all + insert-all (~400 writes per scan: 200 deletes +
+ * 200 inserts + meta). The old pattern burned D1's free daily row
+ * write limit (Dec 4: the limit was already exceeded by midday and
+ * every scan failed at this write step with D1_ERROR). Upsert needs
+ * a unique index on scan_rows.ticker (migration 0011); until that
+ * index exists the upsert throws and we fall back to the old
+ * replace-all path so scans keep storing. Rows that left the
+ * ranking are deleted (usually a handful). */
+async function storeSnapshot(
+  db: Db,
+  rows: CleanRow[],
+  meta: { totalInRange: number; gainersCount: number; source: string },
+): Promise<void> {
+  const metaValues = {
+    id: 1,
+    asOf: new Date(),
+    totalInRange: meta.totalInRange,
+    gainersCount: meta.gainersCount,
+    source: meta.source,
+  };
+  const metaUpsert = db
+    .insert(schema.scanMeta)
+    .values(metaValues)
+    .onConflictDoUpdate({ target: schema.scanMeta.id, set: metaValues });
+  try {
+    const upserts: BatchItem<"sqlite">[] = rows.map((c) => {
+      const { ticker, ...rest } = scanRowValues(c);
+      return db
+        .insert(schema.scanRows)
+        .values({ ticker, ...rest })
+        .onConflictDoUpdate({ target: schema.scanRows.ticker, set: rest });
+    });
+    const keepTickers = rows.map((c) => c.ticker);
+    const statements: BatchItem<"sqlite">[] = [metaUpsert, ...upserts];
+    if (keepTickers.length > 0) {
+      statements.push(
+        db.delete(schema.scanRows).where(notInArray(schema.scanRows.ticker, keepTickers)),
+      );
+    }
+    const [first, ...rest] = statements;
+    if (first) await db.batch([first, ...rest]);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "";
+    if (/ON CONFLICT|UNIQUE constraint/i.test(msg)) {
+      // No unique index on scan_rows.ticker yet (migration 0011 not
+      // applied): fall back to replace-all so the scan still stores.
+      console.error("[scan] upsert store failed, falling back to replace-all", e);
+      const statements: BatchItem<"sqlite">[] = [
+        db.delete(schema.scanRows),
+        metaUpsert,
+        ...rows.map((c) => db.insert(schema.scanRows).values(scanRowValues(c))),
+      ];
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+    } else {
+      throw e;
+    }
+  }
+}
+
+/** Write back only the rows enrichment actually changed (the
+ * enrichment phase's update step). Never throws: a failed
+ * enrichment write must not fail the scan — the core snapshot is
+ * already stored, so enrichment just waits for the next scan. */
+async function updateSnapshotRows(db: Db, rows: CleanRow[]): Promise<number> {
+  if (rows.length === 0) return 0;
+  try {
+    const upserts: BatchItem<"sqlite">[] = rows.map((c) => {
+      const { ticker, ...rest } = scanRowValues(c);
+      return db
+        .insert(schema.scanRows)
+        .values({ ticker, ...rest })
+        .onConflictDoUpdate({ target: schema.scanRows.ticker, set: rest });
+    });
+    const [first, ...rest] = upserts;
+    if (first) await db.batch([first, ...rest]);
+    return rows.length;
+  } catch (e) {
+    console.error("[scan] enrichment update failed — core snapshot already stored", e);
+    return 0;
+  }
+}
+
+/** Whether enrichment changed any stored field of a row: only these
+ * fields are written back after the enrichment phase, so a scan that
+ * re-checks a ticker and gets the same verdicts costs no D1 write.
+ * `at` fields compare by timestamp (null = never checked). */
+export function enrichmentChanged(core: CleanRow, merged: CleanRow): boolean {
+  const at = (d: Date | null) => (d ? d.getTime() : null);
+  return (
+    core.avgVol !== merged.avgVol ||
+    core.rvol !== merged.rvol ||
+    core.sharesOut !== merged.sharesOut ||
+    core.newsTitle !== merged.newsTitle ||
+    core.newsUrl !== merged.newsUrl ||
+    at(core.newsAt) !== at(merged.newsAt) ||
+    core.mxStatus !== merged.mxStatus ||
+    at(core.mxAt) !== at(merged.mxAt) ||
+    core.musaffaStatus !== merged.musaffaStatus ||
+    at(core.musaffaAt) !== at(merged.musaffaAt) ||
+    core.zoyaStatus !== merged.zoyaStatus ||
+    at(core.zoyaAt) !== at(merged.zoyaAt)
+  );
+}
+
+export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stored: number }> {
+  const startedAt = Date.now();
+  // Enrichment must finish by this time (20s after scan start, so
+  // the final update write still fits the Worker's ~30s budget);
+  // the core snapshot below is NOT time-boxed — it must land.
+  const enrichDeadline = startedAt + SCAN_ENRICH_DEADLINE_MS;
   const picked = webullRankType(new Date());
   const candidates: WebullRankType[] = [picked, "1d", "preMarket", "afterMarket"].filter(
     (v, i, a) => a.indexOf(v) === i,
@@ -1191,6 +1372,40 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
     ]),
   );
 
+  // ---- Phase 1: the core snapshot stores FIRST (Dec 7). ----
+  // The ranking + business screen + carried-over enrichment from the
+  // previous snapshot (headlines and halal-source verdicts stand
+  // until this scan's enrichment refreshes them) are stored NOW,
+  // before any slow enrichment runs — so a fresh ranking always
+  // lands even if enrichment is cut short by the deadline below.
+  // The core rows carry EMPTY_PILLARS (unchecked, never passed);
+  // the enrichment phase writes back only the rows it changes.
+  const coreRows: CleanRow[] = screened.map((s) => ({
+    ticker: s.r.ticker,
+    name: s.r.name,
+    price: s.r.price,
+    change: s.r.change,
+    pctChange: s.r.pctChange,
+    volume: s.r.volume,
+    marketCap: s.r.marketCap,
+    nasdaqPath: s.r.nasdaqPath,
+    sector: s.sector,
+    industry: s.industry,
+    businessStatus: s.businessStatus,
+    businessReason: s.businessReason,
+    ...EMPTY_PILLARS,
+    ...(prevNewsMap.get(s.r.ticker) ?? { newsTitle: null, newsUrl: null, newsAt: null }),
+    ...(prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
+  }));
+  await storeSnapshot(db, coreRows, { totalInRange, gainersCount: ranked.length, source: usedRank });
+
+  // ---- Phase 2: enrichment, time-boxed to enrichDeadline. ----
+  // Every phase below checks the deadline before starting a chunk
+  // and races each chunk against it, so the scan can never overrun
+  // the Worker's budget again. A cut-short phase just leaves that
+  // enrichment for the next scan (5 minutes later) — the fresh
+  // ranking is already stored.
+  //
   // 5 Pillars enrichment: only $2-$20 names already past the session's
   // gain threshold that pass one of the two halal rules can qualify —
   // business-clean (List 1's rule) or halal on MX / Musaffa / Zoya in
@@ -1211,18 +1426,26 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
       .map((s) => s.r.ticker),
   );
   const enrichMap = new Map<string, PillarFields>();
-  await Promise.all(
-    screened
-      .filter((s) => candidateTickers.has(s.r.ticker))
-      .map(async (s) => {
-        try {
-          enrichMap.set(s.r.ticker, await enrichCandidate(s.r));
-        } catch {
-          // One candidate's quote/news failure never fails the scan;
-          // it keeps EMPTY_PILLARS (unchecked, never passed).
-        }
-      }),
-  );
+  if (Date.now() < enrichDeadline && candidateTickers.size > 0) {
+    // One Promise.all for all candidates (parallel, like before),
+    // raced against the deadline: a slow batch is cut off and the
+    // candidates that already finished still land in enrichMap.
+    await raceDeadline(
+      Promise.all(
+        screened
+          .filter((s) => candidateTickers.has(s.r.ticker))
+          .map(async (s) => {
+            try {
+              enrichMap.set(s.r.ticker, await enrichCandidate(s.r));
+            } catch {
+              // One candidate's quote/news failure never fails the scan;
+              // it keeps EMPTY_PILLARS (unchecked, never passed).
+            }
+          }),
+      ),
+      enrichDeadline,
+    );
+  }
 
   // News for the whole ranking (Dec 7): every gainer's latest
   // headline, up to 140 per scan in Webull's order — the pillar
@@ -1239,17 +1462,21 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
   const newsMap = new Map<string, { title: string; url: string; at: Date } | null>();
   const newsTargets = screened.filter((s) => !enrichMap.has(s.r.ticker)).slice(0, NEWS_MAX_PER_SCAN);
   for (let i = 0; i < newsTargets.length; i += NEWS_CONCURRENCY) {
-    if (Date.now() - newsStartedAt > NEWS_BUDGET_MS) break;
+    if (Date.now() - newsStartedAt > NEWS_BUDGET_MS || Date.now() > enrichDeadline) break;
     const chunk = newsTargets.slice(i, i + NEWS_CONCURRENCY);
-    await Promise.all(
-      chunk.map(async (s) => {
-        try {
-          newsMap.set(s.r.ticker, await fetchLatestNews(s.r.ticker));
-        } catch {
-          // Keep the previous headline (carried over below).
-        }
-      }),
+    const done = await raceDeadline(
+      Promise.all(
+        chunk.map(async (s) => {
+          try {
+            newsMap.set(s.r.ticker, await fetchLatestNews(s.r.ticker));
+          } catch {
+            // Keep the previous headline (carried over below).
+          }
+        }),
+      ),
+      enrichDeadline,
     );
+    if (done === undefined) break;
   }
 
   // List 2 halal-source enrichment (Dec 3, final rule): EVERY gainer
@@ -1281,136 +1508,63 @@ async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: number; stor
   // stand and the next scan retries it.
   const HALAL_SCAN_CONCURRENCY = 4;
   for (let i = 0; i < sourceCandidates.length; i += HALAL_SCAN_CONCURRENCY) {
+    if (Date.now() > enrichDeadline) break;
     const chunk = sourceCandidates.slice(i, i + HALAL_SCAN_CONCURRENCY);
-    await Promise.all(
-      chunk.map(async (s) => {
-        try {
-          sourceMap.set(
-            s.r.ticker,
-            await checkHalalSources(s.r.ticker, prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
-          );
-        } catch {
-          // Keep the previous verdicts for this ticker.
-        }
-      }),
+    const done = await raceDeadline(
+      Promise.all(
+        chunk.map(async (s) => {
+          try {
+            sourceMap.set(
+              s.r.ticker,
+              await checkHalalSources(s.r.ticker, prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
+            );
+          } catch {
+            // Keep the previous verdicts for this ticker.
+          }
+        }),
+      ),
+      enrichDeadline,
     );
+    if (done === undefined) break;
     if (i + HALAL_SCAN_CONCURRENCY < sourceCandidates.length) {
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
   }
 
-  const top: CleanRow[] = screened.map((s) => {
-    // Headline precedence: pillar enrichment (freshest) > this
-    // scan's news pass > the previous snapshot's headline. A fresh
-    // "no headline found" never erases a stored one.
-    const enriched = enrichMap.get(s.r.ticker);
-    const fetched = newsMap.get(s.r.ticker);
+  // Merge enrichment over the core rows (same precedence as before)
+  // and write back ONLY the rows enrichment actually changed —
+  // a re-check that returns the same verdicts costs no D1 write.
+  // Headline precedence: pillar enrichment (freshest) > this scan's
+  // news pass > the previous snapshot's headline (already carried
+  // into the core row). A fresh "no headline found" never erases a
+  // stored one.
+  const mergedRows: CleanRow[] = coreRows.map((c) => {
+    const enriched = enrichMap.get(c.ticker);
+    const fetched = newsMap.get(c.ticker);
     const news =
       enriched?.newsTitle != null
         ? { newsTitle: enriched.newsTitle, newsUrl: enriched.newsUrl, newsAt: enriched.newsAt }
         : fetched != null
           ? { newsTitle: fetched.title, newsUrl: fetched.url, newsAt: fetched.at }
-          : (prevNewsMap.get(s.r.ticker) ?? { newsTitle: null, newsUrl: null, newsAt: null });
+          : { newsTitle: c.newsTitle, newsUrl: c.newsUrl, newsAt: c.newsAt };
+    const sources = sourceMap.get(c.ticker) ?? {
+      mxStatus: c.mxStatus,
+      mxAt: c.mxAt,
+      musaffaStatus: c.musaffaStatus,
+      musaffaAt: c.musaffaAt,
+      zoyaStatus: c.zoyaStatus,
+      zoyaAt: c.zoyaAt,
+    };
     return {
-      ticker: s.r.ticker,
-      name: s.r.name,
-      price: s.r.price,
-      change: s.r.change,
-      pctChange: s.r.pctChange,
-      volume: s.r.volume,
-      marketCap: s.r.marketCap,
-      nasdaqPath: s.r.nasdaqPath,
-      sector: s.sector,
-      industry: s.industry,
-      businessStatus: s.businessStatus,
-      businessReason: s.businessReason,
+      ...c,
       ...(enriched ?? EMPTY_PILLARS),
       ...news,
-      ...(sourceMap.get(s.r.ticker) ?? prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
+      ...sources,
     };
   });
-
-  // Store the snapshot. Upserts — one write per row — instead of the
-  // old delete-all + insert-all (~400 writes per scan: 200 deletes +
-  // 200 inserts + meta). The old pattern burned D1's free daily row
-  // write limit (Dec 4: the limit was already exceeded by midday and
-  // every scan failed at this write step with D1_ERROR). Upsert needs
-  // a unique index on scan_rows.ticker (migration 0011); until that
-  // index exists the upsert throws and we fall back to the old
-  // replace-all path so scans keep storing. Rows that left the
-  // ranking are deleted (usually a handful).
-  const rowValues = (c: (typeof top)[number]) => ({
-    ticker: c.ticker,
-    name: c.name,
-    price: c.price,
-    change: c.change,
-    pctChange: c.pctChange,
-    volume: c.volume,
-    marketCap: c.marketCap,
-    nasdaqPath: c.nasdaqPath,
-    sector: c.sector,
-    industry: c.industry,
-    businessStatus: c.businessStatus,
-    businessReason: c.businessReason,
-    avgVol: c.avgVol,
-    rvol: c.rvol,
-    sharesOut: c.sharesOut,
-    newsTitle: c.newsTitle,
-    newsUrl: c.newsUrl,
-    newsAt: c.newsAt,
-    mxStatus: c.mxStatus,
-    mxAt: c.mxAt,
-    musaffaStatus: c.musaffaStatus,
-    musaffaAt: c.musaffaAt,
-    zoyaStatus: c.zoyaStatus,
-    zoyaAt: c.zoyaAt,
-  });
-  const metaValues = {
-    id: 1,
-    asOf: new Date(),
-    totalInRange,
-    gainersCount: ranked.length,
-    source: usedRank,
-  };
-  const metaUpsert = db
-    .insert(schema.scanMeta)
-    .values(metaValues)
-    .onConflictDoUpdate({ target: schema.scanMeta.id, set: metaValues });
-  try {
-    const upserts: BatchItem<"sqlite">[] = top.map((c) => {
-      const { ticker, ...rest } = rowValues(c);
-      return db
-        .insert(schema.scanRows)
-        .values({ ticker, ...rest })
-        .onConflictDoUpdate({ target: schema.scanRows.ticker, set: rest });
-    });
-    const keepTickers = top.map((c) => c.ticker);
-    const statements: BatchItem<"sqlite">[] = [metaUpsert, ...upserts];
-    if (keepTickers.length > 0) {
-      statements.push(
-        db.delete(schema.scanRows).where(notInArray(schema.scanRows.ticker, keepTickers)),
-      );
-    }
-    const [first, ...rest] = statements;
-    if (first) await db.batch([first, ...rest]);
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : "";
-    if (/ON CONFLICT|UNIQUE constraint/i.test(msg)) {
-      // No unique index on scan_rows.ticker yet (migration 0011 not
-      // applied): fall back to replace-all so the scan still stores.
-      console.error("[scan] upsert store failed, falling back to replace-all", e);
-      const statements: BatchItem<"sqlite">[] = [
-        db.delete(schema.scanRows),
-        metaUpsert,
-        ...top.map((c) => db.insert(schema.scanRows).values(rowValues(c))),
-      ];
-      const [first, ...rest] = statements;
-      if (first) await db.batch([first, ...rest]);
-    } else {
-      throw e;
-    }
-  }
-  return { totalInRange, stored: top.length };
+  const changedRows = mergedRows.filter((m, i) => enrichmentChanged(coreRows[i]!, m));
+  await updateSnapshotRows(db, changedRows);
+  return { totalInRange, stored: coreRows.length };
 }
 
 // ---------- live tick ----------

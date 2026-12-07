@@ -16,4 +16,4 @@ execSync(
   "npx esbuild client/src/indicators.ts --bundle --platform=node --format=esm --outfile=build-test/indicators.mjs --log-level=warning",
   { cwd: root, stdio: "inherit" },
 );
-execSync("node --test tests/screening.test.ts tests/indicators.test.ts", { cwd: root, stdio: "inherit" });
+execSync("node --test tests/screening.test.ts tests/indicators.test.ts tests/scan-store.test.ts", { cwd: root, stdio: "inherit" });

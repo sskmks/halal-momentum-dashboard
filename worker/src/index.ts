@@ -9,6 +9,7 @@
 //   POST /api/liveTick          -> fresh Webull tick + dashboard
 //   POST /api/refreshScan       -> { source: "manual" | "scheduled" }
 //   POST /api/runHalalSweep     -> full MX/Musaffa/Zoya coverage pass
+//   POST /api/getOptions        -> Webull Options Opportunities rankings
 //   POST /api/setBusinessOverride, /api/importHalalList,
 //        /api/addHalalTicker, /api/removeHalalTicker,
 //        /api/clearHalalList, /api/toggleStar, /api/getTickerDetail
@@ -27,7 +28,7 @@
 // and why the in-code ET gate (not the cron expression) is the
 // authority on the window.
 
-import { Actions, ctxFor, getDb, setHalalMaxPerScan, type Env } from "./server";
+import { Actions, ctxFor, getDb, setHalalMaxPerScan, setScanEnrichDeadlineMs, type Env } from "./server";
 
 const MUTATIONS = new Set([
   "setBusinessOverride",
@@ -55,6 +56,10 @@ function applyEnv(env: Env): void {
   if (env.HALAL_MAX_PER_SCAN) {
     const n = Number(env.HALAL_MAX_PER_SCAN);
     if (Number.isFinite(n)) setHalalMaxPerScan(n);
+  }
+  if (env.SCAN_ENRICH_DEADLINE_MS) {
+    const n = Number(env.SCAN_ENRICH_DEADLINE_MS);
+    if (Number.isFinite(n)) setScanEnrichDeadlineMs(n);
   }
 }
 
