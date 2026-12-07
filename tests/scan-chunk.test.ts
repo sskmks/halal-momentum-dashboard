@@ -1,29 +1,70 @@
 // Scan-chunk tests — run with `npm test`.
 //
 // They prove the Dec 7 chunking fix: a full 200-row scan stores
-// even when `db.batch` refuses any batch bigger than ~30 statements
-// (the live failure was "D1_ERROR: too many SQL variables" from one
-// ~202-statement upsert batch). The fake D1 throws that exact error
-// for oversized batches, and the scan must still store all 200 rows
-// and record diagnostic step "ok".
+// even when `db.batch` refuses any batch whose total bound variables
+// exceed ~100 (the live failure was "D1_ERROR: too many SQL variables"
+// from one ~202-statement upsert batch, and again from a 25-row chunk).
+// One row upsert carries 47 bound variables (24 INSERT values + 23
+// ON CONFLICT SET values), so at most 2 fit per batch (2 x 47 = 94).
+// The fake D1 throws that exact error for oversized batches, and the
+// scan must still store all 200 rows and record diagnostic step "ok".
+// The prune-delete is covered too: a single DELETE with a 200-value
+// NOT IN list is 200 variables in one statement, so stale tickers
+// are deleted at most 10 per statement.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { getTableName } from "drizzle-orm";
 import { fetchAndStoreScan } from "../build-test/server.mjs";
 
-// ---------- fake D1 with a per-batch statement limit ----------
+// ---------- fake D1 with a per-batch SQL-variable limit ----------
 
-type Stmt = { kind: "insert" | "delete"; table: string; values?: unknown };
+type Stmt = {
+  kind: "insert" | "delete";
+  table: string;
+  values?: unknown;
+  condition?: unknown;
+};
 
-const MAX_BATCH_STATEMENTS = 30;
+const MAX_BATCH_VARIABLES = 100;
 
-function makeFakeDb() {
+/** The values of an IN/NOT IN list in a Drizzle WHERE condition:
+ * the condition's queryChunks hold one Array chunk whose elements
+ * are Param objects (`.value`) — one per bound variable. */
+function inListValues(cond: unknown): unknown[] {
+  const chunks = (cond as { queryChunks?: unknown[] })?.queryChunks;
+  if (!Array.isArray(chunks)) return [];
+  const out: unknown[] = [];
+  for (const chunk of chunks) {
+    if (Array.isArray(chunk)) {
+      for (const el of chunk) {
+        out.push(
+          el && typeof el === "object" && "value" in el ? (el as { value: unknown }).value : el,
+        );
+      }
+    }
+  }
+  return out;
+}
+
+/** Bound variables in one Drizzle statement, as D1 counts them:
+ * an upsert carries its INSERT values plus its ON CONFLICT SET
+ * values (all but the conflict target), a DELETE carries its
+ * IN-list values. */
+function stmtVars(s: Stmt): number {
+  if (s.kind === "insert") {
+    const keys = s.values ? Object.keys(s.values as object).length : 0;
+    return keys * 2 - 1;
+  }
+  return inListValues(s.condition).length;
+}
+
+function makeFakeDb(prevRows: unknown[]) {
   const batches: Stmt[][] = [];
   const diag: Record<string, unknown>[] = [];
   const selectFrom = (table: unknown) => {
     const name = getTableName(table as never);
     if (name === "business_overrides") return Promise.resolve([]);
-    if (name === "scan_rows") return Promise.resolve([]);
+    if (name === "scan_rows") return Promise.resolve(prevRows);
     return Promise.resolve([]);
   };
   const insertInto = (table: unknown) => {
@@ -39,14 +80,20 @@ function makeFakeDb() {
   const deleteFrom = (table: unknown) => {
     const name = getTableName(table as never);
     const stmt: Stmt = { kind: "delete", table: name };
-    return Object.assign(stmt, { where: () => stmt });
+    return Object.assign(stmt, {
+      where: (cond: unknown) => {
+        stmt.condition = cond;
+        return stmt;
+      },
+    });
   };
   const db = {
     select: () => ({ from: selectFrom }),
     insert: insertInto,
     delete: deleteFrom,
     batch: async (statements: Stmt[]) => {
-      if (statements.length > MAX_BATCH_STATEMENTS) {
+      const total = statements.reduce((sum, s) => sum + stmtVars(s), 0);
+      if (total > MAX_BATCH_VARIABLES) {
         throw new Error("D1_ERROR: too many SQL variables at offset 359: SQLITE_ERROR");
       }
       batches.push(statements);
@@ -69,6 +116,25 @@ const TICKERS: string[] = Array.from({ length: 200 }, (_, i) => {
   const second = String.fromCharCode(65 + (i % 26));
   return `${first}${second}`;
 });
+
+// Previous snapshot rows: 5 tickers still in the new ranking (kept)
+// and 12 that left it (stale — the prune must delete exactly these,
+// in statements of at most 10 tickers each: 10 + 2).
+const STALE_TICKERS = Array.from({ length: 12 }, (_, i) => `ZZ${String.fromCharCode(65 + i)}`);
+const PREV_ROWS: Record<string, unknown>[] = [...TICKERS.slice(0, 5), ...STALE_TICKERS].map(
+  (ticker) => ({
+    ticker,
+    mxStatus: null,
+    mxAt: null,
+    musaffaStatus: null,
+    musaffaAt: null,
+    zoyaStatus: null,
+    zoyaAt: null,
+    newsTitle: null,
+    newsUrl: null,
+    newsAt: null,
+  }),
+);
 
 // ---------- stubbed fetch ----------
 
@@ -145,46 +211,69 @@ async function stubFetch(url: string | URL | Request): Promise<unknown> {
   throw new Error(`unexpected fetch in scan-chunk test: ${u}`);
 }
 
-// ---------- the test ----------
+// ---------- the tests ----------
 
-test("200-row scan stores when db.batch refuses batches over 30 statements", async () => {
+test("200-row scan stores when db.batch refuses batches over 100 variables", async () => {
   const realFetch = globalThis.fetch;
   globalThis.fetch = stubFetch as never;
   try {
-    const { db, batches, diag } = makeFakeDb();
+    const { db, batches, diag } = makeFakeDb(PREV_ROWS);
     const result = await fetchAndStoreScan({ db: db as never });
     assert.equal(result.stored, 200);
     assert.equal(result.totalInRange, 200);
-    // No batch ever carried more than 30 statements — the fake D1
-    // would have thrown "too many SQL variables" otherwise, and the
-    // scan would have failed at the core store like it did live.
+    // No batch ever carried more than 100 bound variables — the
+    // fake D1 would have thrown "too many SQL variables" otherwise,
+    // and the scan would have failed at the core store like it did
+    // live. (A single row upsert is 47 variables, so a batch holds
+    // at most 2 of them: 2 x 47 = 94.)
     for (const b of batches) {
-      assert.ok(b.length <= MAX_BATCH_STATEMENTS, `batch of ${b.length} statements`);
+      const total = b.reduce((sum, s) => sum + stmtVars(s), 0);
+      assert.ok(total <= MAX_BATCH_VARIABLES, `batch of ${total} variables`);
+      assert.ok(b.length <= 2, `batch of ${b.length} statements`);
     }
-    // The core store runs first, in order: [meta], 8 row chunks of
-    // 25, [prune delete] — the enrichment update batches come after.
-    // (The update rows also carry avgVol null for non-pillar rows,
-    // so the core rows are identified by batch position, not by
-    // field values.)
-    assert.ok(batches.length >= 10, `expected >= 10 batches, got ${batches.length}`);
+    // The core store runs first, in order: [meta], then the row
+    // upserts in chunks of 2, then the prune deletes. The enrichment
+    // update batches come after.
     const metaBatch = batches[0]!;
     assert.equal(metaBatch.filter((s) => s.kind === "insert" && s.table === "scan_meta").length, 1);
-    const rowChunks = batches.slice(1, 9);
-    assert.equal(rowChunks.length, 8);
-    for (const chunk of rowChunks) assert.equal(rowInserts(chunk).length, 25);
-    const coreRows = rowChunks.flatMap((chunk) => rowInserts(chunk));
+    assert.equal(metaBatch.length, 1);
+    // All 200 tickers were upserted in the core store (2 per batch).
+    const coreRows = batches.slice(1, 101).flatMap((chunk) => rowInserts(chunk));
     assert.equal(coreRows.length, 200);
     assert.deepEqual(
       coreRows.map((r) => r.ticker).sort(),
       [...TICKERS].sort(),
     );
     for (const r of coreRows) assert.equal(r.businessStatus, "clean");
-    const deleteBatch = batches[9]!;
-    assert.equal(deleteBatch.filter((s) => s.kind === "delete").length, 1);
     // The scan recorded success, not a core_store failure.
     assert.equal(diag.length, 1);
     assert.equal(diag[0]!.step, "ok");
     assert.match(String(diag[0]!.error), /stored 200 rows/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("prune-delete never issues a statement with more than 10 variables", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = stubFetch as never;
+  try {
+    const { db, batches } = makeFakeDb(PREV_ROWS);
+    await fetchAndStoreScan({ db: db as never });
+    const deletes = batches.flat().filter((s) => s.kind === "delete");
+    // 12 stale tickers, 10 per statement: exactly 2 delete
+    // statements (10 + 2), each at most 10 variables.
+    assert.equal(deletes.length, 2);
+    for (const d of deletes) {
+      const vars = inListValues(d.condition).length;
+      assert.ok(vars <= 10, `delete with ${vars} variables`);
+      assert.ok(vars > 0, "delete with no values");
+    }
+    // Exactly the stale tickers were deleted — nothing that is
+    // still in the ranking, and no stale ticker left behind.
+    const deleted = deletes.flatMap((d) => inListValues(d.condition));
+    assert.deepEqual([...deleted].sort(), [...STALE_TICKERS].sort());
+    for (const t of TICKERS) assert.ok(!deleted.includes(t), `${t} wrongly pruned`);
   } finally {
     globalThis.fetch = realFetch;
   }

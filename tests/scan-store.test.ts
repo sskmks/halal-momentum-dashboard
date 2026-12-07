@@ -217,14 +217,15 @@ test("scan stores the core snapshot even when enrichment is slow", async () => {
     // deadline — the scan must NOT have waited for them.
     assert.ok(elapsed < 4000, `scan took ${elapsed}ms, enrichment was not cut off`);
     // Exactly three D1 batches: the core store, chunked (Dec 7) —
-    // [meta], [3 row upserts], [prune delete]. No enrichment update
-    // batch — nothing finished in time. No batch carries more than
-    // STORE_BATCH_SIZE (25) statements.
+    // [meta], [2 row upserts], [1 row upsert]. No prune delete —
+    // nothing is stale (no previous rows) — and no enrichment
+    // update batch — nothing finished in time. No batch carries
+    // more than STORE_BATCH_SIZE (2) statements.
     assert.equal(batches.length, 3);
-    for (const b of batches) assert.ok(b.length <= 25, `batch of ${b.length} statements`);
+    for (const b of batches) assert.ok(b.length <= 2, `batch of ${b.length} statements`);
     const all = batches.flat();
     assert.equal(all.filter((s) => s.kind === "insert" && s.table === "scan_meta").length, 1);
-    assert.equal(all.filter((s) => s.kind === "delete").length, 1);
+    assert.equal(all.filter((s) => s.kind === "delete").length, 0);
     const rows = rowInserts(all);
     assert.equal(rows.length, 3);
     assert.deepEqual(
@@ -255,9 +256,10 @@ test("scan stores the core snapshot even when enrichment fails outright", async 
     const { db, batches } = makeFakeDb();
     const result = await fetchAndStoreScan({ db: db as never });
     assert.equal(result.stored, 3);
-    // Three chunked core-store batches: [meta], [3 rows], [delete].
+    // Three chunked core-store batches: [meta], [2 rows], [1 row].
+    // No prune delete — nothing is stale (no previous rows).
     assert.equal(batches.length, 3);
-    for (const b of batches) assert.ok(b.length <= 25, `batch of ${b.length} statements`);
+    for (const b of batches) assert.ok(b.length <= 2, `batch of ${b.length} statements`);
     const rows = rowInserts(batches.flat());
     assert.equal(rows.length, 3);
     assert.deepEqual(
@@ -282,10 +284,12 @@ test("scan writes back only the rows enrichment changed (positive control)", asy
     const { db, batches } = makeFakeDb();
     const result = await fetchAndStoreScan({ db: db as never });
     assert.equal(result.stored, 3);
-    // Four batches: the three chunked core-store batches, then the
-    // enrichment update. No batch carries more than 25 statements.
-    assert.equal(batches.length, 4);
-    for (const b of batches) assert.ok(b.length <= 25, `batch of ${b.length} statements`);
+    // Five batches: the three chunked core-store batches ([meta],
+    // [2 rows], [1 row] — no prune delete, nothing is stale), then
+    // the enrichment update in two chunks ([2 rows], [1 row]).
+    // No batch carries more than 2 statements.
+    assert.equal(batches.length, 5);
+    for (const b of batches) assert.ok(b.length <= 2, `batch of ${b.length} statements`);
     const allRows = rowInserts(batches.flat());
     assert.equal(allRows.length, 6);
     const coreRows = allRows.filter((r) => r.avgVol === null);
