@@ -78,6 +78,13 @@
       "when": 1796403469536,
       "tag": "0011_scan_rows_ticker_unique_index",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796652570755,
+      "tag": "0012_scan_diag",
+      "breakpoints": true
     }
   ]
 }
