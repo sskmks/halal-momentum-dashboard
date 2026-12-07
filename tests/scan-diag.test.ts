@@ -156,8 +156,9 @@ test("business map failure is recorded but the scan still stores", async () => {
     const { db, batches, diagInserts } = makeFakeDb();
     const result = await fetchAndStoreScan({ db: db as never });
     assert.equal(result.stored, 3);
-    // The core snapshot landed (one batch: meta + 3 rows + delete).
-    assert.equal(batches.length, 1);
+    // The core snapshot landed (three chunked batches: [meta],
+    // [3 rows], [delete]).
+    assert.equal(batches.length, 3);
     // Two diagnostic writes, in order: the screener failure, then
     // the scan's success (the single row is overwritten by "ok").
     assert.equal(diagInserts.length, 2);
@@ -226,7 +227,8 @@ test("successful scan records ok", async () => {
     const { db, batches, diagInserts } = makeFakeDb();
     const result = await fetchAndStoreScan({ db: db as never });
     assert.equal(result.stored, 3);
-    assert.equal(batches.length, 1);
+    // Three chunked core-store batches: [meta], [3 rows], [delete].
+    assert.equal(batches.length, 3);
     // Exactly one diagnostic write: the success record.
     assert.equal(diagInserts.length, 1);
     assert.equal(diagInserts[0]!.values.step, "ok");
