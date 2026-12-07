@@ -13,8 +13,10 @@ import {
   mergeBaseCandlesInto,
   mergeCandleLists,
   mergeCandlePairs,
+  parseOptionRankData,
   parseWebullChartData,
   parseYahooChartData,
+  rateNews,
   webullRankType,
   inRefreshWindow,
 } from "../build-test/server.mjs";
@@ -38,6 +40,28 @@ test("business-only screen: haram businesses are haram, ratios never consulted",
   // Clean-business name that AAOIFI ratio screens reject must be IN here
   // (ratios are ignored by design — this is the user's confirmed rule).
   assert.equal(classifyBusiness("VGAS", "Verona Pharma", "Health Care", "Biotechnology", undefined).status, "clean");
+});
+
+test("business-only screen: meat rule — JBS is haram, a generic meat business is unverified, never clean", () => {
+  // JBS (pork processor) is haram by seed — the Dec 7 catch.
+  assert.equal(classifyBusiness("JBS", "JBS S.A.", "Consumer Staples", "Meat/Poultry/Fish", undefined).status, "haram");
+  assert.equal(
+    classifyBusiness("JBS", "JBS S.A.", "Consumer Staples", "Meat/Poultry/Fish", undefined).reason,
+    "Pork processing — JBS",
+  );
+  // A generic meat business can't be verified pork-free: unknown, never clean.
+  assert.equal(
+    classifyBusiness("XXXX", "Some Meat Co", "Consumer Staples", "Meat/Poultry/Fish", undefined).status,
+    "unknown",
+  );
+  // Tyson / Hormel stay haram by seed.
+  assert.equal(classifyBusiness("TSN", "Tyson Foods", "Consumer Staples", "Meat/Poultry/Fish", undefined).status, "haram");
+  // A manual override still wins over the meat rule either way.
+  assert.equal(
+    classifyBusiness("XXXX", "Some Meat Co", "Consumer Staples", "Meat/Poultry/Fish", { status: "clean", reason: "checked: beef only" })
+      .status,
+    "clean",
+  );
 });
 
 test("business-only screen: unknown is NEVER guessed clean", () => {
@@ -242,4 +266,64 @@ test("merge base candles into 10s: aligned buckets, open=first, close=last, high
   assert.equal(out.length, 2);
   assert.deepEqual(out[0], { time: 100, open: 10, high: 12, low: 9, close: 11, volume: 300 });
   assert.deepEqual(out[1], { time: 110, open: 11, high: 11.5, low: 10.5, close: 11.2, volume: 50 });
+});
+
+test("news rating: UP / DOWN / NEUTRAL from the headline words only", () => {
+  assert.equal(rateNews("Nvidia shares surge after earnings beat"), "up");
+  assert.equal(rateNews("FDA approves breakthrough drug, stock jumps 12%"), "up");
+  assert.equal(rateNews("Company wins $2B contract, raises guidance"), "up");
+  assert.equal(rateNews("Stock plunges after earnings miss, guidance cut"), "down");
+  assert.equal(rateNews("Shares fall as SEC opens investigation"), "down");
+  assert.equal(rateNews("Analyst downgrades stock on weak demand"), "down");
+  assert.equal(rateNews("Company reports quarterly results"), "neutral");
+  assert.equal(rateNews("CEO to speak at industry conference Tuesday"), "neutral");
+  // Both directions in one headline -> neutral, never a guess.
+  assert.equal(rateNews("Shares surge then fall in volatile session"), "neutral");
+  assert.equal(rateNews(null), "neutral");
+  assert.equal(rateNews(""), "neutral");
+});
+
+test("options rank: Webull option/rank/list parses to entries, screenshot values exact", () => {
+  // Live shape, OI tab (rankType=totalPosition), Dec 7 2026 07:00 EST snapshot.
+  const { entries, latestUpdateTime } = parseOptionRankData({
+    rankType: "totalPosition",
+    direction: -1,
+    hasMore: true,
+    latestUpdateTime: 1796644800000,
+    hasOpraPermission: false,
+    data: [
+      {
+        ticker: { tickerId: 913257561, symbol: "NVDA", name: "Nvidia Corporation", close: "138.81", change: "-11.76", changeRatio: "-0.0781" },
+        values: { tickerId: 913257561, volume: "7095599", position: "20276906", volumeCallPutRatio: "0.58", positionCallPutRatio: "0.83", price: "138.81", changeRatio: "-0.0781", change: "-11.76" },
+      },
+      {
+        ticker: { tickerId: 913243251, symbol: "SPY", name: "State Street® SPDR® S&P 500® ETF Trust", close: "728.08", change: "-11.10", changeRatio: "-0.0150" },
+        values: { tickerId: 913243251, volume: "14347224", position: "14291423", volumeCallPutRatio: "1.13", positionCallPutRatio: "1.64", price: "728.08", changeRatio: "-0.0150", change: "-11.10" },
+      },
+      {
+        ticker: { tickerId: 913243249, symbol: "QQQ", name: "Invesco QQQ Trust", close: "654.41", change: "-17.75", changeRatio: "-0.0264" },
+        values: { tickerId: 913243249, volume: "9596771", position: "13130443", volumeCallPutRatio: "1.02", positionCallPutRatio: "1.29", price: "654.41", changeRatio: "-0.0264", change: "-17.75" },
+      },
+    ],
+  });
+  assert.equal(latestUpdateTime, 1796644800000);
+  assert.equal(entries.length, 3);
+  // NVDA: $138.81 −7.81% OI 20.28M P/C 0.83 — the Dec 6 screenshot row, exact.
+  const nvda = entries[0];
+  assert.equal(nvda?.tickerId, 913257561);
+  assert.equal(nvda?.symbol, "NVDA");
+  assert.equal(nvda?.name, "Nvidia Corporation");
+  assert.equal(nvda?.price, 138.81);
+  assert.equal(nvda?.change, -11.76);
+  assert.ok(nvda != null && Math.abs(nvda.pctChange - -7.81) < 1e-9, `pctChange ${nvda?.pctChange}`);
+  assert.equal(nvda?.volume, 7095599);
+  assert.equal(nvda?.openInterest, 20276906);
+  assert.equal(nvda?.pcRatio, 0.83);
+  assert.equal(entries[1]?.symbol, "SPY");
+  assert.equal(entries[1]?.openInterest, 14291423);
+  assert.ok(entries[2] != null && Math.abs(entries[2].pctChange - -2.64) < 1e-9);
+  // Rows without a symbol or a price are dropped, never crash the list.
+  assert.deepEqual(parseOptionRankData({ data: [{ ticker: {}, values: {} }, { ticker: { symbol: "ZZZ" }, values: {} }] }).entries, []);
+  assert.deepEqual(parseOptionRankData(null).entries, []);
+  assert.deepEqual(parseOptionRankData({}).entries, []);
 });
