@@ -55,9 +55,11 @@ import {
   CandlestickSeries,
   ColorType,
   LineSeries,
+  LineStyle,
   createChart,
   type CandlestickData,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
   type LineData,
   type UTCTimestamp,
@@ -68,6 +70,7 @@ import {
   bucketFor,
   emaSeries,
   mergeSeedCandles,
+  preMarketHighLow,
   sortDedupeCandles,
   vwapSeries,
   type LiveCandle,
@@ -200,6 +203,9 @@ export function ChartPanel({
   const hasSeedRef = useRef(false);
   const lastCanvasPaintRef = useRef(0);
   const lastPaintedTimeRef = useRef(0);
+  // Pre-market high/low price lines (Dec 7): recreated on every
+  // repaint from the painted candles, removed before redrawing.
+  const pmLinesRef = useRef<IPriceLine[]>([]);
   const [legend, setLegend] = useState<Record<LineKey, number | null>>({
     ema5: null,
     ema9: null,
@@ -245,7 +251,10 @@ export function ChartPanel({
       chart = createChart(container, {
         width: container.clientWidth,
         height: CHART_HEIGHT,
-        layout: { background: { type: ColorType.Solid, color: "#000000" }, textColor: "#93a1af" },
+        // No TradingView branding anywhere (user, Dec 4): the chart
+        // library's attribution logo is switched off; the data is
+        // Webull + Yahoo, never TradingView.
+        layout: { background: { type: ColorType.Solid, color: "#000000" }, textColor: "#93a1af", attributionLogo: false },
         grid: { vertLines: { color: "rgba(255,255,255,0.06)" }, horzLines: { color: "rgba(255,255,255,0.06)" } },
         crosshair: { vertLine: { color: "#647383" }, horzLine: { color: "#647383" } },
         rightPriceScale: { borderColor: "#232d38" },
@@ -285,6 +294,7 @@ export function ChartPanel({
       chartRef.current = null;
       candleSeriesRef.current = null;
       lineSeriesRef.current = { ema5: null, ema9: null, ema20: null, vwap: null };
+      pmLinesRef.current = [];
       hasSeedRef.current = false;
       lastPaintedTimeRef.current = 0;
       lastCanvasPaintRef.current = 0;
@@ -338,6 +348,43 @@ export function ChartPanel({
         lastPaintedTimeRef.current = clean[clean.length - 1]?.time ?? 0;
         lastCanvasPaintRef.current = Date.now();
         chartRef.current?.timeScale().scrollToRealTime();
+      }
+      // Pre-market high/low (Dec 7): dashed lines at today's
+      // pre-market high/low from the painted candles, redrawn on
+      // every repaint so they track the forming session. Nothing
+      // draws before the open when there are no pre-market candles.
+      for (const line of pmLinesRef.current) {
+        try {
+          candleSeries.removePriceLine(line);
+        } catch {
+          // Already gone with a recreated series — nothing to remove.
+        }
+      }
+      pmLinesRef.current = [];
+      const pm = preMarketHighLow(clean);
+      if (pm && pm.high > pm.low) {
+        try {
+          pmLinesRef.current = [
+            candleSeries.createPriceLine({
+              price: pm.high,
+              color: "#f7b955",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "PM High",
+            }),
+            candleSeries.createPriceLine({
+              price: pm.low,
+              color: "#7aa2f7",
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "PM Low",
+            }),
+          ];
+        } catch (err) {
+          console.error("PM lines failed", err);
+        }
       }
     } catch (err) {
       // A chart failure must never take the page down: log it and

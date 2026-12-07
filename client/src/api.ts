@@ -16,6 +16,7 @@ import type {
   ChartResponse,
   ChartTimeframe,
   DashboardResponse,
+  OptionsResponse,
   RefreshResponse,
   SweepResponse,
   TickerDetail,
@@ -60,6 +61,7 @@ export const api = {
   clearHalalList: (args: Record<string, never> = {}) => call<{ ok: true }>("clearHalalList", args),
   toggleStar: (args: { ticker: string }) => call<{ starred: boolean }>("toggleStar", args),
   getTickerDetail: (args: { ticker: string }) => call<TickerDetail>("getTickerDetail", args),
+  getOptions: (args: Record<string, never> = {}) => call<OptionsResponse>("getOptions", args),
   getChart: (args: { ticker: string; timeframe: ChartTimeframe }) => call<ChartResponse>("getChart", args),
 };
 

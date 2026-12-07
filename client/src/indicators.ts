@@ -136,3 +136,48 @@ export function sortDedupeCandles(candles: LiveCandle[]): LiveCandle[] {
   for (const c of candles) byTime.set(c.time, c);
   return [...byTime.values()].sort((a, b) => a.time - b.time);
 }
+
+// ---- Pre-market high / low (Dec 7) ----
+// The MTS chart draws the pre-market session's high and low as
+// dashed price lines, so a breakout above the pre-market high (or
+// a drop below the pre-market low) is visible at a glance.
+// Pre-market = candles before 9:30 AM Eastern on the same day as
+// the LATEST candle (the fetched session is intraday-only: Yahoo
+// 1m with includePrePost, or Webull's last-10-minutes paging).
+// Returns null when there are no pre-market candles yet.
+const ET_TIME_FMT = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  hour: "numeric",
+  minute: "numeric",
+  hour12: false,
+});
+
+function etMinutesOfDay(timeSeconds: number): number {
+  const parts = ET_TIME_FMT.formatToParts(new Date(timeSeconds * 1000));
+  let h = 0;
+  let m = 0;
+  for (const p of parts) {
+    if (p.type === "hour") h = Number(p.value) % 24;
+    if (p.type === "minute") m = Number(p.value);
+  }
+  return h * 60 + m;
+}
+
+export function preMarketHighLow(candles: LiveCandle[]): { high: number; low: number } | null {
+  if (candles.length === 0) return null;
+  const last = candles[candles.length - 1] as LiveCandle;
+  const lastDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", dateStyle: "short" }).format(
+    new Date(last.time * 1000),
+  );
+  const dayFmt = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", dateStyle: "short" });
+  let high: number | null = null;
+  let low: number | null = null;
+  for (const c of candles) {
+    if (dayFmt.format(new Date(c.time * 1000)) !== lastDay) continue;
+    if (etMinutesOfDay(c.time) >= 9 * 60 + 30) continue;
+    high = high == null ? c.high : Math.max(high, c.high);
+    low = low == null ? c.low : Math.min(low, c.low);
+  }
+  if (high == null || low == null) return null;
+  return { high, low };
+}
