@@ -46,3 +46,7 @@ crons = ["*/5 8-23 * * MON-FRI", "*/5 0-1 * * SAT"]
 [assets]
 directory = "client/dist"
 binding = "ASSETS"
+# Worker must run before assets so it can stamp correct
+# Content-Type headers (assets upload metadata arrived as
+# application/octet-stream; iPhone downloaded the page as a file).
+run_worker_first = true
