@@ -1,6 +1,6 @@
 # Cloudflare Workers — Halal Dashboard API
 # Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
-name = "halal-dashboard-api"
+name = "mts"
 main = "worker/src/index.ts"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
