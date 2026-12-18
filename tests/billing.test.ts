@@ -1,0 +1,75 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+// @ts-expect-error bundled by tests/run.mjs
+import {
+  checkoutParams, hashPassword, isEntitled, paywallEnforced,
+  trialCodeMatches, verifyPassword, verifyStripeSignature,
+} from "../build-test/billing.mjs";
+
+const base = { userId: "u1", email: "a@b.com", origin: "https://mts.halalmts.workers.dev" };
+
+test("checkout: $9.99/mo, no trial without code", () => {
+  const p = checkoutParams({ ...base, trial: false });
+  assert.equal(p.mode, "subscription");
+  assert.equal(p["line_items[0][price_data][unit_amount]"], "999");
+  assert.equal(p["line_items[0][price_data][recurring][interval]"], "month");
+  assert.equal(p["subscription_data[trial_period_days]"], undefined);
+  assert.equal(p["line_items[1][price_data][unit_amount]"], undefined);
+  assert.match(p["custom_text[submit][message]"], /\$9\.99\/month/);
+});
+
+test("checkout: trial code = $0.99 today + 3-day trial then $9.99/mo", () => {
+  const p = checkoutParams({ ...base, trial: true });
+  assert.equal(p["line_items[1][price_data][unit_amount]"], "99");
+  assert.equal(p["line_items[1][price_data][recurring][interval]"], undefined);
+  assert.equal(p["subscription_data[trial_period_days]"], "3");
+  assert.match(p["custom_text[submit][message]"], /\$0\.99 today for 3 days, then \$9\.99\/month/);
+  assert.equal(p.payment_method_collection, "always");
+});
+
+test("trial code match is case-insensitive, wrong code rejected", () => {
+  assert.equal(trialCodeMatches({}, "mts99"), true);
+  assert.equal(trialCodeMatches({}, " MTS99 "), true);
+  assert.equal(trialCodeMatches({}, "NOPE"), false);
+  assert.equal(trialCodeMatches({}, undefined), false);
+  assert.equal(trialCodeMatches({ TRIAL_CODE: "HALAL3" }, "halal3"), true);
+  assert.equal(trialCodeMatches({ TRIAL_CODE: "HALAL3" }, "MTS99"), false);
+});
+
+test("paywall enforces only when on AND Stripe configured (owner never locked out by half-setup)", () => {
+  assert.equal(paywallEnforced({}), false);
+  assert.equal(paywallEnforced({ PAYWALL_ENABLED: "1" }), false);
+  assert.equal(paywallEnforced({ STRIPE_SECRET_KEY: "sk_test_x" }), false);
+  assert.equal(paywallEnforced({ PAYWALL_ENABLED: "1", STRIPE_SECRET_KEY: "sk_test_x" }), true);
+});
+
+test("entitlement: owner free forever, active/trialing in, canceled out", () => {
+  const now = 1_800_000_000;
+  const u = (over: object) => ({ id: "1", email: "a@b.com", password_hash: "", stripe_customer_id: null, stripe_subscription_id: null, subscription_status: null, current_period_end: null, is_owner: 0, ...over });
+  assert.equal(isEntitled(null, now), false);
+  assert.equal(isEntitled(u({ is_owner: 1 }), now), true);
+  assert.equal(isEntitled(u({ subscription_status: "trialing", current_period_end: now + 100 }), now), true);
+  assert.equal(isEntitled(u({ subscription_status: "active", current_period_end: now + 100 }), now), true);
+  assert.equal(isEntitled(u({ subscription_status: "canceled", current_period_end: now + 100 }), now), false);
+  assert.equal(isEntitled(u({ subscription_status: null }), now), false);
+  assert.equal(isEntitled(u({ subscription_status: "past_due", current_period_end: now - 100 }), now), false);
+});
+
+test("password hash/verify", async () => {
+  const h = await hashPassword("correct horse battery");
+  assert.equal(await verifyPassword("correct horse battery", h), true);
+  assert.equal(await verifyPassword("wrong", h), false);
+});
+
+test("stripe webhook signature", async () => {
+  const secret = "whsec_test";
+  const payload = JSON.stringify({ type: "checkout.session.completed" });
+  const t = Math.floor(Date.now() / 1000);
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${t}.${payload}`));
+  const sig = [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  assert.equal(await verifyStripeSignature(payload, `t=${t},v1=${sig}`, secret), true);
+  assert.equal(await verifyStripeSignature(payload, `t=${t},v1=${"0".repeat(64)}`, secret), false);
+  assert.equal(await verifyStripeSignature(payload, null, secret), false);
+  assert.equal(await verifyStripeSignature(payload, `t=${t - 9999},v1=${sig}`, secret), false);
+});
