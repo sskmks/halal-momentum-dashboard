@@ -7,6 +7,7 @@ export type BusinessStatus = "clean" | "haram" | "unknown";
 export type SourceStatus = "compliant" | "not_compliant" | "doubtful" | "unknown";
 export type SourceName = "MX" | "Musaffa" | "Zoya";
 export type List2Verdict = "halal" | "out" | "check";
+export type SessionKind = "preMarket" | "1d" | "afterMarket";
 
 export interface ScanRow {
   ticker: string;
@@ -40,6 +41,12 @@ export interface ScanRow {
   halalSources: SourceName[];
   list2Verdict: List2Verdict;
   list2Reason: string;
+  // Dec 18 display fields (optional so an older backend still parses).
+  displayCountry?: string | null;
+  displaySharesOut?: number | null;
+  displayRvol?: number | null;
+  displayRvolEstimated?: boolean;
+  newsHot?: boolean;
 }
 
 export type OptionRankKind = "vol" | "oi";
@@ -63,6 +70,11 @@ export interface OptionRow {
   halalSources: SourceName[];
   list2Verdict: List2Verdict;
   list2Reason: string;
+  displayCountry?: string | null;
+  displaySharesOut?: number | null;
+  displayRvol?: number | null;
+  displayRvolEstimated?: boolean;
+  newsHot?: boolean;
 }
 
 export interface OptionsResponse {
@@ -112,6 +124,12 @@ export interface DashboardResponse {
   marketOpen: boolean;
   live: boolean;
   liveBackedOff: boolean;
+  // Dec 18: full 200-row Webull-order snapshot the client derives
+  // every list from, plus session/version for the pipelined tick.
+  rows?: ScanRow[];
+  session?: SessionKind;
+  autoSession?: SessionKind;
+  version?: number;
 }
 
 export interface TickerDetail {
@@ -146,6 +164,22 @@ export interface TickerDetail {
   newsUrl: string | null;
   newsAt: string | null;
   newsRating: "up" | "down" | "neutral" | null;
+  displayCountry?: string | null;
+  displaySharesOut?: number | null;
+  displayRvol?: number | null;
+  displayRvolEstimated?: boolean;
+  newsHot?: boolean;
+}
+
+export interface TickerNewsItem {
+  title: string;
+  url: string | null;
+  at: string;
+  rating: "up" | "down" | "neutral" | null;
+}
+export interface TickerNewsResponse {
+  ticker: string;
+  items: TickerNewsItem[];
 }
 
 export interface RefreshResponse {

@@ -18,8 +18,10 @@ import type {
   DashboardResponse,
   OptionsResponse,
   RefreshResponse,
+  SessionKind,
   SweepResponse,
   TickerDetail,
+  TickerNewsResponse,
 } from "./types";
 
 const API_URL = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, "") || "";
@@ -48,8 +50,8 @@ async function call<T>(action: string, args: Record<string, unknown>): Promise<T
 }
 
 export const api = {
-  getDashboard: (args: Record<string, never> = {}) => call<DashboardResponse>("getDashboard", args),
-  liveTick: (args: Record<string, never> = {}) => call<DashboardResponse>("liveTick", args),
+  getDashboard: (args: { session?: SessionKind } = {}) => call<DashboardResponse>("getDashboard", args),
+  liveTick: (args: { session?: SessionKind } = {}) => call<DashboardResponse>("liveTick", args),
   refreshScan: (args: { source?: "manual" | "scheduled" } = {}) =>
     call<RefreshResponse>("refreshScan", { source: "manual", ...args }),
   runHalalSweep: (args: Record<string, never> = {}) => call<SweepResponse>("runHalalSweep", args),
@@ -62,6 +64,15 @@ export const api = {
   toggleStar: (args: { ticker: string }) => call<{ starred: boolean }>("toggleStar", args),
   getTickerDetail: (args: { ticker: string }) => call<TickerDetail>("getTickerDetail", args),
   getOptions: (args: Record<string, never> = {}) => call<OptionsResponse>("getOptions", args),
+  // May 404 on an older backend — degrade to "not started".
+  refreshOptions: async (args: Record<string, never> = {}): Promise<{ ok: boolean; started: boolean }> => {
+    try {
+      return await call<{ ok: boolean; started: boolean }>("refreshOptions", args);
+    } catch {
+      return { ok: false, started: false };
+    }
+  },
+  getTickerNews: (args: { ticker: string }) => call<TickerNewsResponse>("getTickerNews", args),
   getChart: (args: { ticker: string; timeframe: ChartTimeframe }) => call<ChartResponse>("getChart", args),
 };
 
