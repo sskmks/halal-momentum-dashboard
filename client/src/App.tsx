@@ -651,7 +651,10 @@ function shareRows(prev: Row[] | undefined, next: Row[]): Row[] {
     return p && rowEqual(p, r) ? p : r;
   });
 }
-const snapKey = (d: Dash) => d.version ?? (d.asOf ? new Date(d.asOf).getTime() : 0);
+// Freshness key is the snapshot time. (Server `version` is a build
+// string, not a number — using it here froze the list after first
+// paint: every tick compared equal and was dropped.)
+const snapKey = (d: Dash) => (d.asOf ? new Date(d.asOf).getTime() : 0);
 
 function loadCachedSnapshot(): Dash | null {
   try {
