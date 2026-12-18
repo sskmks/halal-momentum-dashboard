@@ -146,7 +146,7 @@ function resetDeadline() {
 
 // Runs FIRST in this file: the Nasdaq screener is cached in the
 // module, so the throw must happen while the cache is still cold.
-test("business map failure is recorded but the scan still stores", async () => {
+test("business map failure is layered over (stale/backoff) and the scan still stores", async () => {
   const realFetch = globalThis.fetch;
   webullMode = "ok";
   nasdaqMode = "throw";
@@ -159,13 +159,12 @@ test("business map failure is recorded but the scan still stores", async () => {
     // The core snapshot landed (three chunked batches: [meta],
     // [3 rows], [delete]).
     assert.equal(batches.length, 3);
-    // Two diagnostic writes, in order: the screener failure, then
-    // the scan's success (the single row is overwritten by "ok").
-    assert.equal(diagInserts.length, 2);
-    assert.equal(diagInserts[0]!.values.step, "business_map");
-    assert.match(String(diagInserts[0]!.values.error), /Nasdaq screener unreachable/);
-    assert.equal(diagInserts[1]!.values.step, "ok");
-    assert.equal(diagInserts[1]!.values.error, "stored 3 rows");
+    // Dec 18 layered business data: a Nasdaq failure serves the
+    // stale layer with backoff and never blanks rows, so it is no
+    // longer a scan diagnostic — only the success record lands.
+    assert.equal(diagInserts.length, 1);
+    assert.equal(diagInserts[0]!.values.step, "ok");
+    assert.equal(diagInserts[0]!.values.error, "stored 3 rows");
   } finally {
     globalThis.fetch = realFetch;
     webullMode = "ok";

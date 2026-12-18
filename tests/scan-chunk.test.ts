@@ -229,7 +229,12 @@ test("200-row scan stores when db.batch refuses batches over 100 variables", asy
     for (const b of batches) {
       const total = b.reduce((sum, s) => sum + stmtVars(s), 0);
       assert.ok(total <= MAX_BATCH_VARIABLES, `batch of ${total} variables`);
-      assert.ok(b.length <= 2, `batch of ${b.length} statements`);
+      // scan_rows upserts are 47 variables each, so at most 2 per
+      // batch; the Dec 18 per-ticker cache upserts are smaller
+      // rows, batched by the same variable budget instead.
+      if (b.some((st) => st.table === "scan_rows")) {
+        assert.ok(b.length <= 2, `scan_rows batch of ${b.length} statements`);
+      }
     }
     // The core store runs first, in order: [meta], then the row
     // upserts in chunks of 2, then the prune deletes. The enrichment
