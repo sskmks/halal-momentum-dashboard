@@ -21,6 +21,9 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: false,
+    // Older iPhone Safari must parse the bundle — no blank page.
+    target: ["es2020", "safari15"],
+    cssTarget: "safari15",
   },
   server: {
     port: 5173,
