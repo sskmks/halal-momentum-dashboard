@@ -50,3 +50,11 @@ binding = "ASSETS"
 # Content-Type headers (assets upload metadata arrived as
 # application/octet-stream; iPhone downloaded the page as a file).
 run_worker_first = true
+
+# ---- Subscription paywall ($9.99/mo, $0.99 3-day trial code MTS99) ----
+# Paywall stays OFF until Stripe is connected: set secrets
+# STRIPE_SECRET_KEY + STRIPE_WEBHOOK_SECRET, then flip
+# PAYWALL_ENABLED to "1". Owner email is free forever.
+[vars]
+OWNER_EMAIL = "shahidullahshahid805@gmail.com"
+PAYWALL_ENABLED = "0"
