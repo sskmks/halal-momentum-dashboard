@@ -37,6 +37,7 @@
 // authority on the window.
 
 import { Actions, ctxFor, getDb, setHalalMaxPerScan, setScanEnrichDeadlineMs, type Env } from "./server";
+import { currentUser, handleBilling, isEntitled, paywallEnforced } from "./billing";
 
 const MUTATIONS = new Set([
   "setBusinessOverride",
@@ -147,9 +148,20 @@ export default {
     if (url.pathname === "/api/health" && request.method === "GET") {
       return json({ ok: true, time: new Date().toISOString() });
     }
+    const billing = await handleBilling(request, env, url);
+    if (billing) return billing;
     const m = /^\/api\/([A-Za-z]+)$/.exec(url.pathname);
     if (m && request.method === "POST") {
       const name = m[1] as keyof typeof Actions;
+      // Subscription paywall: when enforced, every data action needs
+      // an entitled account (owner free forever). Entitlement is
+      // cached per isolate for 60s, so the 1s tick stays fast.
+      if (paywallEnforced(env)) {
+        const user = await currentUser(env, request);
+        if (!isEntitled(user)) {
+          return json({ error: "subscription_required" }, 402);
+        }
+      }
       if (MUTATIONS.has(name) && env.API_TOKEN) {
         const token = request.headers.get("x-api-token") ?? request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "");
         if (token !== env.API_TOKEN) return json({ error: "unauthorized" }, 401);

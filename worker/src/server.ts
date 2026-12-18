@@ -59,6 +59,14 @@ export interface Env {
   HALAL_MAX_PER_SCAN?: string;
   SCAN_ENRICH_DEADLINE_MS?: string;
   API_TOKEN?: string;
+  // Subscription paywall (billing.ts). All optional; paywall stays
+  // off until PAYWALL_ENABLED=1 and STRIPE_SECRET_KEY is set.
+  PAYWALL_ENABLED?: string;
+  OWNER_EMAIL?: string;
+  TRIAL_CODE?: string;
+  SITE_URL?: string;
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
 }
 
 export type Db = DrizzleD1Database<typeof schema>;
