@@ -3,18 +3,42 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="color-scheme" content="dark" />
     <!-- Empty inline icon: stops the browser fetching /favicon.ico. -->
     <link rel="icon" href="data:," />
     <!-- Site name (user, Dec 4): MTS. The list itself is still
          Webull Top Gainers — that stays as the subtitle under the
          header, as the data-source label. -->
     <title>MTS — Halal Momentum</title>
+    <!-- Instant shell: dark background + loading text paint before any
+         JS/CSS arrives, so the page is never blank on a phone. -->
+    <style>
+      html, body { margin: 0; background: #060809; color: #f4f7f5;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      #mts-boot { padding: 28px 20px; font-size: 22px; font-weight: 800; }
+      #mts-boot small { display: block; margin-top: 8px; font-size: 14px;
+        font-weight: 500; color: #93a1af; }
+      #mts-boot button { margin-top: 18px; padding: 12px 22px; border: 0;
+        border-radius: 999px; background: #00c087; color: #03130c;
+        font-size: 15px; font-weight: 800; }
+    </style>
     <script src="./src/main.tsx" type="module"></script>
   </head>
   <body>
-    <div
-      data-generated-space-root=""
-    ></div>
+    <div data-generated-space-root="">
+      <div id="mts-boot">MTS<small>Loading live halal momentum…</small></div>
+    </div>
+    <noscript><div id="mts-boot">MTS<small>Turn on JavaScript to load the live list.</small></div></noscript>
+    <script>
+      // If the app bundle fails to start (old cache, network drop),
+      // say so with a reload button instead of a blank page.
+      setTimeout(function () {
+        var boot = document.getElementById("mts-boot");
+        if (boot) {
+          boot.innerHTML = "MTS<small>Still loading — check your connection, then reload.</small>" +
+            '<br><button onclick="location.reload()">Reload MTS</button>';
+        }
+      }, 12000);
+    </script>
   </body>
 </html>
