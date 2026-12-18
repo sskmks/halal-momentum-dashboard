@@ -133,3 +133,64 @@ export const scanDiag = sqliteTable("scan_diag", {
   error: text("error").notNull().default(""),
   at: integer("at", { mode: "timestamp_ms" }).notNull(),
 });
+
+// ---- Dec 18 MTS-parity caches ----
+// Per-ticker enrichment caches, written ONLY by targeted upserts of
+// changed rows (behind the live tick / in enrichment), never by
+// rewriting the whole snapshot. They exist so business data,
+// country, float/RVOL inputs, halal verdicts and headlines survive
+// isolate restarts and can NEVER be blanked by a failed upstream
+// fetch: a blank sector/industry/country from Nasdaq (the Dec 17
+// MTS bug, live on the website as cleanCount 0 / unknownCount 200)
+// must not overwrite a known value. All reads/writes of these
+// tables are best-effort in server.ts, so the Worker keeps working
+// before migration 0013 is applied (fields just fill from memory).
+
+// Business identity per ticker: Nasdaq screener sector/industry/
+// country, layered with SEC SIC description + business-address
+// country as fallback. Non-empty fields only ever overwrite.
+export const tickerBusinessCache = sqliteTable("ticker_business_cache", {
+  ticker: text("ticker").primaryKey(),
+  sector: text("sector").notNull().default(""),
+  industry: text("industry").notNull().default(""),
+  country: text("country"),
+  sic: text("sic"),
+  source: text("source").notNull().default(""),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// Webull quote metrics per ticker (getQuote): the inputs for
+// displaySharesOut (outstandingShares) and the ~ RVOL estimate
+// (avgVol10D / avgVol3M) where Webull publishes no rvol10d value.
+export const tickerQuoteMetrics = sqliteTable("ticker_quote_metrics", {
+  ticker: text("ticker").primaryKey(),
+  tickerId: integer("ticker_id").notNull().default(0),
+  avgVol10d: real("avg_vol_10d"),
+  avgVol3m: real("avg_vol_3m"),
+  sharesOut: real("shares_out"),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// MX / Musaffa / Zoya verdicts per ticker, independent of the scan
+// snapshot so a ticker that leaves and re-enters the ranking (or is
+// only in a manually picked session / the options lists) keeps its
+// verdicts. Same semantics as the scan_rows source columns.
+export const tickerSourceCache = sqliteTable("ticker_source_cache", {
+  ticker: text("ticker").primaryKey(),
+  mxStatus: text("mx_status").notNull().default("unknown"),
+  mxAt: integer("mx_at", { mode: "timestamp_ms" }),
+  musaffaStatus: text("musaffa_status").notNull().default("unknown"),
+  musaffaAt: integer("musaffa_at", { mode: "timestamp_ms" }),
+  zoyaStatus: text("zoya_status").notNull().default("unknown"),
+  zoyaAt: integer("zoya_at", { mode: "timestamp_ms" }),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// Newest known headline per ticker (wire + per-ticker rotation).
+export const tickerNewsCache = sqliteTable("ticker_news_cache", {
+  ticker: text("ticker").primaryKey(),
+  title: text("title").notNull(),
+  url: text("url").notNull(),
+  at: integer("at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});

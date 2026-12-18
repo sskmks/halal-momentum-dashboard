@@ -266,21 +266,47 @@ export function classifyBusiness(
   if (ind === "Tobacco") return { status: "haram", reason: "Tobacco" };
   if (ind === "Ordnance And Accessories") return { status: "haram", reason: "Weapons — ordnance & accessories" };
 
+  // SEC SIC descriptions (the fallback business source when the
+  // Nasdaq screener is unreachable — Dec 18) name industries
+  // differently from Nasdaq, so the haram industries are also
+  // matched by keyword. These run before the sector rules so a
+  // SIC-only row (no Nasdaq sector) is screened just as strictly:
+  // banks / savings / credit unions / insurance / brokers /
+  // mortgage & consumer finance are riba; malt beverages, wines
+  // and distilled liquors are alcohol; cigarettes are tobacco;
+  // ordnance / small arms / ammunition / missiles are weapons.
+  if (/\b(banks?|savings institutions?|credit unions?|bank holding companies)\b/i.test(ind)) {
+    return { status: "haram", reason: "Bank — interest (riba) lending" };
+  }
+  if (/\binsurance\b/i.test(ind)) return { status: "haram", reason: "Conventional insurance company" };
+  if (
+    /\b(security brokers|investment advice|mortgage bankers|loan brokers|consumer finance|personal credit|finance companies|investment bankers)\b/i.test(
+      ind,
+    )
+  ) {
+    return { status: "haram", reason: `Conventional finance — riba-based business (${ind})` };
+  }
+  if (/\b(malt beverages|wines?|brandy|distilled|liquors?)\b/i.test(ind)) {
+    return { status: "haram", reason: "Alcohol business" };
+  }
+  if (/\b(cigarettes?|tobacco products?)\b/i.test(ind)) return { status: "haram", reason: "Tobacco" };
+  if (/\b(ordnance|small arms|ammunition|guided missiles|tanks & tank)\b/i.test(ind)) {
+    return { status: "haram", reason: "Weapons business" };
+  }
+  if (/\badult entertainment\b/i.test(ind)) return { status: "haram", reason: "Adult entertainment" };
+
+  if (ind === "Blank Checks") {
+    return { status: "unknown", reason: "SPAC — no operating business yet; check what it plans to merge with" };
+  }
+  if (ind === "Real Estate Investment Trusts") {
+    if (/\bmortgage\b/i.test(name)) return { status: "haram", reason: "Mortgage lending — riba" };
+    return { status: "clean", reason: "Real estate investment trust — property business" };
+  }
   if (sec === "Finance") {
-    if (ind === "Blank Checks") {
-      return { status: "unknown", reason: "SPAC — no operating business yet; check what it plans to merge with" };
-    }
-    if (ind === "Real Estate Investment Trusts") {
-      if (/\bmortgage\b/i.test(name)) return { status: "haram", reason: "Mortgage lending — riba" };
-      return { status: "clean", reason: "Real estate investment trust — property business" };
-    }
     // Every other operating Finance company is a conventional riba-based
     // business under the user's rule: lenders, consumer finance,
     // investment banks/brokers, diversified financial services.
     return { status: "haram", reason: `Conventional finance — riba-based business (${ind || "Finance"})` };
-  }
-  if (ind === "Real Estate Investment Trusts" && /\bmortgage\b/i.test(name)) {
-    return { status: "haram", reason: "Mortgage lending — riba" };
   }
 
   for (const rule of NAME_RULES) {
@@ -295,7 +321,7 @@ export function classifyBusiness(
   }
   // Generic meat business: can't tell pork-free from pork, so it is
   // NOT verified clean (user, Dec 7 — this is what caught JBS).
-  if (ind === "Meat/Poultry/Fish" || /\bmeat\b/i.test(ind)) {
+  if (ind === "Meat/Poultry/Fish" || /\b(meat|poultry slaughtering)\b/i.test(ind)) {
     return {
       status: "unknown",
       reason: "Meat business — can't verify pork-free; check it, then mark it clean or haram",
@@ -307,29 +333,172 @@ export function classifyBusiness(
   return { status: "clean", reason: ind };
 }
 
-// Nasdaq sector/industry map, cached in memory — the screener file is
-// ~2.3MB and business types change slowly, so 15 minutes is plenty.
-type BizInfo = { sector: string; industry: string };
+// ---------- layered business data (cannot blank) ----------
+//
+// Dec 17 MTS bug, live on the website Dec 18 (cleanCount 0,
+// unknownCount 200): Nasdaq stopped answering after frequent
+// fetches, the scan stored BLANK sector/industry over good rows,
+// and every name classified 'unknown'. Business data is now
+// layered so it cannot blank, in this order of trust for filling
+// gaps (a non-empty value is never overwritten by an empty one):
+//   1. the in-memory Nasdaq screener map (sector/industry/country
+//      for ~7k tickers), cached 15 min, stale-on-failure with
+//      exponential backoff — a failed or truncated fetch NEVER
+//      replaces a good map;
+//   2. the per-ticker layer (bizLayer): everything ever learned
+//      about a ticker this isolate, seeded from the persisted
+//      ticker_business_cache in D1 and from stored scan rows;
+//   3. SEC submissions SIC description + business-address country,
+//      fetched behind the tick for tickers still missing data.
+// The live tick never waits on any of this: it reads the layers
+// and schedules refreshes behind itself.
+export type BizInfo = { sector: string; industry: string; country: string | null };
+type BizLayerEntry = BizInfo & { sic: string | null; source: string; at: number };
+const bizLayer = new Map<string, BizLayerEntry>();
 let bizCache: { at: number; map: Map<string, BizInfo> } | null = null;
+let bizFetchInFlight: Promise<Map<string, BizInfo>> | null = null;
+let bizNextRetryAt = 0;
+let bizFailures = 0;
+const BIZ_CACHE_TTL_MS = 15 * 60_000;
 
-async function fetchBusinessMap(): Promise<Map<string, BizInfo>> {
-  if (bizCache && Date.now() - bizCache.at < 15 * 60_000) return bizCache.map;
-  const res = await fetch(NASDAQ_SCREENER_URL, {
-    headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" },
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!res.ok) throw new Error(`Nasdaq screener returned ${res.status}`);
-  const json = (await res.json()) as {
-    data?: { rows?: { symbol?: string; sector?: string; industry?: string }[] };
+/** Country display normalization (Nasdaq says "United States",
+ * SEC says "United Kingdom"; MTS shows USA / UK style). Unknown
+ * stays null — never guessed. Pure — unit-tested. */
+export function normalizeCountry(raw: string | null | undefined): string | null {
+  const c = (raw ?? "").trim();
+  if (!c) return null;
+  const map: Record<string, string> = {
+    "United States": "USA",
+    "United States of America": "USA",
+    US: "USA",
+    "United Kingdom": "UK",
+    "Hong Kong": "Hong Kong",
+    "Korea, Republic of": "South Korea",
+    "Korea, South": "South Korea",
+    "Russian Federation": "Russia",
+    "Virgin Islands, British": "British Virgin Islands",
+    "Cayman Islands": "Cayman Islands",
   };
+  return map[c] ?? c;
+}
+
+/** Merge business facts for one ticker into the layer. Only
+ * non-empty fields overwrite — this is the anti-blanking rule.
+ * Returns true when something actually changed. */
+export function mergeBiz(
+  ticker: string,
+  info: Partial<BizInfo> & { sic?: string | null; source?: string },
+): boolean {
+  const t = ticker.trim().toUpperCase();
+  if (!t) return false;
+  const cur = bizLayer.get(t) ?? { sector: "", industry: "", country: null, sic: null, source: "", at: 0 };
+  const next: BizLayerEntry = { ...cur };
+  let changed = false;
+  if (info.sector?.trim() && info.sector.trim() !== cur.sector) {
+    next.sector = info.sector.trim();
+    changed = true;
+  }
+  if (info.industry?.trim() && info.industry.trim() !== cur.industry) {
+    next.industry = info.industry.trim();
+    changed = true;
+  }
+  const country = normalizeCountry(info.country);
+  if (country && country !== cur.country) {
+    next.country = country;
+    changed = true;
+  }
+  if (info.sic?.trim() && info.sic.trim() !== cur.sic) {
+    next.sic = info.sic.trim();
+    changed = true;
+  }
+  if (changed) {
+    next.source = info.source ?? cur.source;
+    next.at = Date.now();
+    bizLayer.set(t, next);
+  }
+  return changed;
+}
+
+function bizFor(ticker: string): BizInfo {
+  const e = bizLayer.get(ticker.trim().toUpperCase());
+  if (e && (e.sector || e.industry || e.country)) {
+    return { sector: e.sector, industry: e.industry, country: e.country };
+  }
+  const m = bizCache?.map.get(ticker.trim().toUpperCase());
+  return m ?? { sector: "", industry: "", country: null };
+}
+
+/** Parse Nasdaq screener rows into the business map. Pure —
+ * unit-tested. Rows with no sector AND no industry AND no country
+ * carry no information and are skipped. */
+export function parseNasdaqScreenerRows(rows: unknown): Map<string, BizInfo> {
   const map = new Map<string, BizInfo>();
-  for (const r of json.data?.rows ?? []) {
+  if (!Array.isArray(rows)) return map;
+  for (const r of rows as { symbol?: string; sector?: string; industry?: string; country?: string }[]) {
     const sym = (r.symbol ?? "").trim().toUpperCase();
     if (!sym) continue;
-    map.set(sym, { sector: (r.sector ?? "").trim(), industry: (r.industry ?? "").trim() });
+    const info: BizInfo = {
+      sector: (r.sector ?? "").trim(),
+      industry: (r.industry ?? "").trim(),
+      country: normalizeCountry(r.country),
+    };
+    if (!info.sector && !info.industry && !info.country) continue;
+    map.set(sym, info);
   }
-  if (map.size > 0) bizCache = { at: Date.now(), map };
   return map;
+}
+
+/** Refresh the Nasdaq map if stale. Never throws and never
+ * blanks: on failure (Nasdaq throttles/hangs after frequent
+ * fetches — verified Dec 18, 15s+ timeouts) the stale map is
+ * served and the next retry backs off (1m doubling to 30m). A
+ * truncated map never replaces a much larger good one. */
+async function refreshBusinessMap(): Promise<Map<string, BizInfo>> {
+  if (bizCache && Date.now() - bizCache.at < BIZ_CACHE_TTL_MS) return bizCache.map;
+  if (bizFetchInFlight) return bizFetchInFlight;
+  if (Date.now() < bizNextRetryAt) return bizCache?.map ?? new Map();
+  bizFetchInFlight = (async () => {
+    try {
+      const res = await fetch(NASDAQ_SCREENER_URL, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+          Accept: "application/json, text/plain, */*",
+          "Accept-Language": "en-US,en;q=0.9",
+          Referer: "https://www.nasdaq.com/market-activity/stocks/screener",
+        },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) throw new Error(`Nasdaq screener returned ${res.status}`);
+      const json = (await res.json()) as { data?: { rows?: unknown } };
+      const map = parseNasdaqScreenerRows(json.data?.rows);
+      if (map.size === 0) throw new Error("Nasdaq screener returned no usable rows");
+      if (bizCache && bizCache.map.size > 1000 && map.size < bizCache.map.size / 2) {
+        throw new Error(`Nasdaq screener truncated (${map.size} vs ${bizCache.map.size} rows)`);
+      }
+      bizCache = { at: Date.now(), map };
+      bizFailures = 0;
+      bizNextRetryAt = 0;
+      for (const [sym, info] of map) mergeBiz(sym, { ...info, source: "nasdaq" });
+      return map;
+    } catch {
+      bizFailures++;
+      bizNextRetryAt = Date.now() + Math.min(30 * 60_000, 60_000 * 2 ** Math.min(bizFailures - 1, 5));
+      return bizCache?.map ?? new Map<string, BizInfo>();
+    } finally {
+      bizFetchInFlight = null;
+    }
+  })();
+  return bizFetchInFlight;
+}
+
+/** Non-blocking snapshot for the tick/read paths: serves whatever
+ * layer exists right now and kicks a refresh behind the caller. */
+function businessMapSnapshot(): Map<string, BizInfo> {
+  if (!bizCache || Date.now() - bizCache.at >= BIZ_CACHE_TTL_MS) {
+    void refreshBusinessMap().catch(() => undefined);
+  }
+  return bizCache?.map ?? new Map();
 }
 
 // ---------- scan ----------
@@ -356,6 +525,13 @@ type ScanRowOut = {
   newsUrl: string | null;
   newsAt: string | null;
   newsRating: NewsRating | null;
+  // Dec 18 MTS display fields: float/shares outstanding, Webull's
+  // own live RVOL (10D) (~ estimate flagged), country, HOT flag.
+  displaySharesOut: number | null;
+  displayRvol: number | null;
+  displayRvolEstimated: boolean;
+  displayCountry: string | null;
+  newsHot: boolean;
   pillarsPassed: number;
   // List 2 (user, Dec 3, final rule): the stock is in Webull's Top
   // Gainers ranking (all prices) AND halal in ANY of Muslim Xchange,
@@ -404,6 +580,11 @@ const scanRowOut = z.object({
   newsUrl: z.string().nullable(),
   newsAt: z.string().nullable(),
   newsRating: z.enum(["up", "down", "neutral"]).nullable(),
+  displaySharesOut: z.number().nullable(),
+  displayRvol: z.number().nullable(),
+  displayRvolEstimated: z.boolean(),
+  displayCountry: z.string().nullable(),
+  newsHot: z.boolean(),
   pillarsPassed: z.number(),
   mxStatus: z.enum(["compliant", "not_compliant", "doubtful", "unknown"]),
   mxAt: z.string().nullable(),
@@ -459,9 +640,14 @@ type CleanRow = Omit<
   | "newsUrl"
   | "newsAt"
   | "newsRating"
+  | "displaySharesOut"
+  | "displayRvol"
+  | "displayRvolEstimated"
+  | "displayCountry"
+  | "newsHot"
 > &
   PillarFields &
-  StoredSourceFields & { nasdaqPath: string };
+  StoredSourceFields & { nasdaqPath: string; tickerId?: number; country?: string | null };
 type RawRow = Omit<
   CleanRow,
   "sector" | "industry" | "businessStatus" | "businessReason" | keyof PillarFields | keyof StoredSourceFields
@@ -651,51 +837,176 @@ export function countPillars(
   return n;
 }
 
-const quoteCache = new Map<number, { at: number; avgVol: number | null; shares: number | null }>();
-const newsCache = new Map<string, { at: number; news: { title: string; url: string; at: Date } | null }>();
+// ---------- Webull quote metrics + live RVOL (10D) ----------
+//
+// displayRvol (Dec 17 MTS rule, verified live Dec 18): Webull's
+// OWN live RVOL (10D) is published on its Most Active ranking —
+//   GET /api/wlas/ranking/topActive?regionId=6&rankType=rvol10d
+//       &pageIndex=N&pageSize=100
+// values.rankValue is the rvol10d figure (e.g. JUNS 5.79,
+// BDRX 6.34 on Dec 18). It is NOT in the topGainers payload and
+// NOT in getQuote. Coverage is partial: pages 1-5 (500 tickers)
+// covered 125/200 of that day's top gainers, pages 6-10 added
+// only 3 more — Webull simply publishes no rvol10d for the rest.
+// For those, displayRvol is a ~ estimate (displayRvolEstimated)
+// from Webull's own avgVol10D (falling back to avgVol3M) in
+// getQuote. The rejected Dec 16 math (cumulative volume / full
+// 3M average shown as if it were Webull's RVOL) is never used
+// unflagged. The rvol map refreshes behind the tick (~12s),
+// stale-on-failure; the tick itself never waits on it.
+const WEBULL_RVOL_URL = "https://quotes-gw.webullfintech.com/api/wlas/ranking/topActive";
+const rvol10dByTicker = new Map<string, { value: number; at: number }>();
+let rvolMapAt = 0;
+let rvolFetchInFlight: Promise<void> | null = null;
+let rvolNextRetryAt = 0;
 
-/** Webull's own quote for a ticker — one fetch serves two pillars.
- * avgVol is Webull's OWN average volume for the stock: the quote's
- * avgVol3M (the average-volume figure Webull itself publishes for
- * the ticker), falling back to avgVol10D when 3M is absent. RVOL is
- * today's volume ÷ this average — the 50-day Nasdaq historical
- * average is gone entirely (user, Dec 3). shares is shares
- * outstanding from the same quote: the float can never exceed it,
- * so outstanding < 10M guarantees the float pillar; a name whose
- * float is small but whose outstanding is 10M+ fails — the
- * conservative direction. */
-async function fetchWebullQuote(tickerId: number): Promise<{ avgVol: number | null; shares: number | null }> {
-  if (!tickerId) return { avgVol: null, shares: null };
-  const hit = quoteCache.get(tickerId);
-  if (hit && Date.now() - hit.at < 6 * 60 * 60_000) return { avgVol: hit.avgVol, shares: hit.shares };
-  let avgVol: number | null = null;
-  let shares: number | null = null;
+/** Parse one topActive rvol10d page. Pure — unit-tested. */
+export function parseRvolRankData(json: unknown): { symbol: string; rvol: number }[] {
+  const data = (json as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data)) return [];
+  const out: { symbol: string; rvol: number }[] = [];
+  for (const item of data) {
+    const it = item as { ticker?: { symbol?: string }; values?: { rankValue?: string } };
+    const symbol = (it?.ticker?.symbol ?? "").trim().toUpperCase();
+    const raw = it?.values?.rankValue;
+    const rvol = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
+    if (symbol && Number.isFinite(rvol) && rvol >= 0) out.push({ symbol, rvol });
+  }
+  return out;
+}
+
+async function refreshRvolMap(): Promise<void> {
+  if (Date.now() - rvolMapAt < 12_000) return;
+  if (rvolFetchInFlight) return rvolFetchInFlight;
+  if (Date.now() < rvolNextRetryAt) return;
+  rvolFetchInFlight = (async () => {
+    try {
+      const pages = await Promise.allSettled(
+        [1, 2, 3, 4, 5].map(async (pageIndex) => {
+          const res = await fetch(
+            `${WEBULL_RVOL_URL}?regionId=6&rankType=rvol10d&pageIndex=${pageIndex}&pageSize=100`,
+            { headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" }, signal: AbortSignal.timeout(8_000) },
+          );
+          if (!res.ok) throw new Error(`Webull rvol10d returned ${res.status}`);
+          return parseRvolRankData(await res.json());
+        }),
+      );
+      let got = 0;
+      const now = Date.now();
+      for (const pg of pages) {
+        if (pg.status !== "fulfilled") continue;
+        for (const e of pg.value) {
+          rvol10dByTicker.set(e.symbol, { value: e.rvol, at: now });
+          got++;
+        }
+      }
+      if (got > 0) rvolMapAt = now;
+      else rvolNextRetryAt = now + 60_000;
+    } catch {
+      rvolNextRetryAt = Date.now() + 60_000;
+    } finally {
+      rvolFetchInFlight = null;
+    }
+  })();
+  return rvolFetchInFlight;
+}
+
+export type QuoteMetrics = {
+  tickerId: number;
+  avgVol10D: number | null;
+  avgVol3M: number | null;
+  sharesOut: number | null;
+  at: number;
+};
+const quoteMetricsByTicker = new Map<string, QuoteMetrics>();
+const tickerIdByTicker = new Map<string, number>();
+const knownTickerNames = new Map<string, string>();
+
+/** displayRvol for one row: Webull's published rvol10d when we
+ * have a fresh one; otherwise a flagged ~ estimate from Webull's
+ * avgVol10D (then avgVol3M); otherwise null. Pure — unit-tested. */
+export function computeDisplayRvol(input: {
+  published: number | null;
+  volume: number;
+  avgVol10D: number | null;
+  avgVol3M: number | null;
+}): { value: number | null; estimated: boolean } {
+  if (input.published != null && Number.isFinite(input.published)) {
+    return { value: input.published, estimated: false };
+  }
+  const avg = input.avgVol10D && input.avgVol10D > 0 ? input.avgVol10D : input.avgVol3M;
+  if (avg && avg > 0 && input.volume >= 0) return { value: input.volume / avg, estimated: true };
+  return { value: null, estimated: false };
+}
+
+function displayRvolFor(ticker: string, volume: number): { value: number | null; estimated: boolean } {
+  const pub = rvol10dByTicker.get(ticker);
+  const fresh = pub && Date.now() - pub.at < 10 * 60_000 ? pub.value : null;
+  const m = quoteMetricsByTicker.get(ticker);
+  return computeDisplayRvol({
+    published: fresh,
+    volume,
+    avgVol10D: m?.avgVol10D ?? null,
+    avgVol3M: m?.avgVol3M ?? null,
+  });
+}
+
+/** Webull's own quote metrics for a ticker (getQuote): avgVol10D,
+ * avgVol3M, outstandingShares. Cached per ticker in the metrics
+ * layer (persisted to ticker_quote_metrics by the enrichment
+ * job); 6h freshness — these inputs change slowly, and RVOL
+ * itself is recomputed from live volume / the published map. */
+async function fetchWebullQuoteMetrics(ticker: string, tickerId: number): Promise<QuoteMetrics | null> {
+  const t = ticker.trim().toUpperCase();
+  if (!t || !tickerId) return quoteMetricsByTicker.get(t) ?? null;
+  tickerIdByTicker.set(t, tickerId);
+  const hit = quoteMetricsByTicker.get(t);
+  if (hit && Date.now() - hit.at < 6 * 60 * 60_000 && hit.tickerId === tickerId) return hit;
   try {
     const res = await fetch(
       `https://quotes-gw.webullfintech.com/api/stock/tickerRealTime/getQuote?tickerId=${tickerId}`,
-      { headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" }, signal: AbortSignal.timeout(12_000) },
+      { headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" }, signal: AbortSignal.timeout(8_000) },
     );
-    if (res.ok) {
-      const json = (await res.json()) as {
-        avgVol3M?: string;
-        avgVol10D?: string;
-        outstandingShares?: string;
-        totalShares?: string;
-      };
-      const avg3 = Number(json.avgVol3M);
-      const avg10 = Number(json.avgVol10D);
-      if (Number.isFinite(avg3) && avg3 > 0) avgVol = avg3;
-      else if (Number.isFinite(avg10) && avg10 > 0) avgVol = avg10;
-      const n = Number(json.outstandingShares ?? json.totalShares);
-      if (Number.isFinite(n) && n > 0) shares = n;
-    }
+    if (!res.ok) return hit ?? null;
+    const json = (await res.json()) as {
+      avgVol3M?: string;
+      avgVol10D?: string;
+      outstandingShares?: string;
+      totalShares?: string;
+    };
+    const num = (v: unknown): number | null => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    const metrics: QuoteMetrics = {
+      tickerId,
+      avgVol10D: num(json.avgVol10D),
+      avgVol3M: num(json.avgVol3M),
+      sharesOut: num(json.outstandingShares ?? json.totalShares),
+      at: Date.now(),
+    };
+    // Never blank known metrics with an empty quote.
+    if (metrics.avgVol10D == null && metrics.avgVol3M == null && metrics.sharesOut == null && hit) return hit;
+    quoteMetricsByTicker.set(t, metrics);
+    return metrics;
   } catch {
-    avgVol = null;
-    shares = null;
+    return hit ?? null;
   }
-  quoteCache.set(tickerId, { at: Date.now(), avgVol, shares });
-  return { avgVol, shares };
 }
+
+/** Pillar inputs from quote metrics: avgVol is Webull's OWN
+ * average volume (avgVol3M, falling back to avgVol10D — the
+ * Dec 3 rule), shares is shares outstanding. */
+async function fetchWebullQuote(
+  tickerId: number,
+  ticker = "",
+): Promise<{ avgVol: number | null; shares: number | null }> {
+  const m = await fetchWebullQuoteMetrics(ticker, tickerId);
+  if (!m) return { avgVol: null, shares: null };
+  return { avgVol: m.avgVol3M ?? m.avgVol10D, shares: m.sharesOut };
+}
+
+const newsCache = new Map<string, { at: number; news: { title: string; url: string; at: Date } | null }>();
 
 function xmlUnescape(s: string): string {
   return s
@@ -736,40 +1047,180 @@ export function rateNews(title: string | null | undefined): NewsRating {
   return "neutral";
 }
 
-/** Newest headline for the ticker from Google News RSS (real publisher
- * headlines with real timestamps; the link is Google's RSS redirect to
- * the publisher's article). */
-async function fetchLatestNews(ticker: string): Promise<{ title: string; url: string; at: Date } | null> {
-  const hit = newsCache.get(ticker);
-  if (hit && Date.now() - hit.at < 10 * 60_000) return hit.news;
-  let news: { title: string; url: string; at: Date } | null = null;
+// ---------- instant news (wire + per-ticker rotation) ----------
+//
+// Dec 18 MTS: news refreshes BEHIND the tick, never blocking it.
+// Fast free public sources in parallel (all verified live
+// Dec 18): the wire — StockTitan RSS (ticker in the link),
+// PRNewswire and Benzinga top-stories RSS (matched by headline)
+// re-read every ~5s — plus a per-ticker rotation over Google
+// News RSS and Yahoo Finance headline RSS. Headlines must name
+// the ticker or the company; sector-roundup headlines that name
+// neither are dropped. newsHot = UP-rated headline under 1h;
+// the client fire rule reads newsAt + newsRating.
+export type NewsItem = { title: string; url: string; at: Date };
+const newsByTicker = new Map<string, NewsItem>();
+const newsCheckedAt = new Map<string, number>();
+let newsWireAt = 0;
+let newsWireInFlight: Promise<void> | null = null;
+
+/** Parse RSS items (title/link/pubDate). Pure — unit-tested. */
+export function parseRssItems(xml: string): NewsItem[] {
+  const items: NewsItem[] = [];
+  for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+    const block = m[1] ?? "";
+    const title = xmlUnescape(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? "");
+    const link = xmlUnescape(block.match(/<link>([\s\S]*?)<\/link>/)?.[1] ?? "");
+    const pub = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] ?? "";
+    const at = new Date(pub);
+    if (!title || !link || Number.isNaN(at.getTime())) continue;
+    items.push({ title, url: link, at });
+  }
+  return items;
+}
+
+const COMPANY_SUFFIX_RE =
+  /\b(inc|corp|corporation|company|co|ltd|limited|plc|holdings?|group|technologies|technology|pharmaceuticals?|therapeutics|biosciences|biotech|systems|solutions|international|global|the|and|of)\b\.?/gi;
+
+/** Does a headline name this ticker/company? Ticker as a word,
+ * $TICKER, (NASDAQ: TICKER), or the company's core name phrase.
+ * Pure — unit-tested. */
+export function headlineNamesTicker(title: string, ticker: string, name?: string): boolean {
+  const t = ticker.trim().toUpperCase();
+  if (!t || !title) return false;
+  const esc = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (new RegExp(`(^|[^A-Za-z])\\$?${esc}([^A-Za-z]|$)`).test(title)) return true;
+  if (name) {
+    const core = name.replace(COMPANY_SUFFIX_RE, " ").replace(/[^A-Za-z0-9 ]/g, " ").trim().replace(/\s+/g, " ");
+    const words = core.split(" ").filter((w) => w.length >= 3);
+    if (words.length >= 2) {
+      const phrase = words.slice(0, 2).join(" ");
+      if (title.toLowerCase().includes(phrase.toLowerCase())) return true;
+    } else if (words.length === 1 && words[0]!.length >= 5) {
+      if (new RegExp(`\\b${words[0]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(title)) return true;
+    }
+  }
+  return false;
+}
+
+function rememberNews(ticker: string, item: NewsItem): boolean {
+  const cur = newsByTicker.get(ticker);
+  if (cur && cur.at.getTime() >= item.at.getTime()) return false;
+  newsByTicker.set(ticker, item);
+  return true;
+}
+
+async function fetchRss(url: string, timeoutMs = 6_000): Promise<NewsItem[]> {
   try {
-    const q = encodeURIComponent(`"${ticker}" stock`);
-    const res = await fetch(`https://news.google.com/rss/search?q=${q}&hl=en-US&gl=US&ceid=US:en`, {
-      headers: { "User-Agent": "Mozilla/5.0" },
-      signal: AbortSignal.timeout(12_000),
+    const res = await fetch(url, {
+      headers: { "User-Agent": "Mozilla/5.0", Accept: "application/rss+xml, application/xml, text/xml" },
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    if (res.ok) {
-      const xml = await res.text();
-      for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
-        const block = m[1] ?? "";
-        const title = xmlUnescape(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? "");
-        const link = xmlUnescape(block.match(/<link>([\s\S]*?)<\/link>/)?.[1] ?? "");
-        const pub = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] ?? "";
-        const at = new Date(pub);
-        if (!title || !link || Number.isNaN(at.getTime())) continue;
-        if (!news || at.getTime() > news.at.getTime()) news = { title, url: link, at };
+    if (!res.ok) return [];
+    return parseRssItems(await res.text());
+  } catch {
+    return [];
+  }
+}
+
+async function fetchGoogleNewsItems(ticker: string): Promise<NewsItem[]> {
+  const q = encodeURIComponent(`"${ticker}" stock`);
+  return fetchRss(`https://news.google.com/rss/search?q=${q}&hl=en-US&gl=US&ceid=US:en`, 8_000);
+}
+
+async function fetchYahooNewsItems(ticker: string): Promise<NewsItem[]> {
+  return fetchRss(
+    `https://feeds.finance.yahoo.com/rss/2.0/headline?s=${encodeURIComponent(ticker)}&region=US&lang=en-US`,
+    8_000,
+  );
+}
+
+/** All headlines for one ticker from the per-ticker sources +
+ * whatever the wire already found, newest first, deduped,
+ * naming the ticker/company. Caller filters by age. */
+async function fetchTickerNewsItems(ticker: string, name?: string): Promise<NewsItem[]> {
+  const t = ticker.trim().toUpperCase();
+  const [google, yahoo] = await Promise.all([fetchGoogleNewsItems(t), fetchYahooNewsItems(t)]);
+  const wire = newsByTicker.get(t);
+  const all = [...google, ...yahoo, ...(wire ? [wire] : [])].filter((i) =>
+    headlineNamesTicker(i.title, t, name ?? knownTickerNames.get(t)),
+  );
+  const seen = new Set<string>();
+  const deduped = all
+    .sort((a, b) => b.at.getTime() - a.at.getTime())
+    .filter((i) => {
+      const key = i.title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  if (deduped[0]) rememberNews(t, deduped[0]);
+  newsCheckedAt.set(t, Date.now());
+  return deduped;
+}
+
+/** Re-read the fast wires and match headlines to known tickers.
+ * Behind the tick only; ~5s cadence; stale-on-failure. Returns
+ * tickers whose newest headline changed (for targeted persist). */
+async function refreshNewsWire(): Promise<string[]> {
+  if (Date.now() - newsWireAt < 5_000) return [];
+  if (newsWireInFlight) {
+    await newsWireInFlight.catch(() => undefined);
+    return [];
+  }
+  const changed: string[] = [];
+  newsWireInFlight = (async () => {
+    newsWireAt = Date.now();
+    const [stockTitan, prn, benzinga] = await Promise.all([
+      fetchRss("https://www.stocktitan.net/rss", 5_000),
+      fetchRss("https://www.prnewswire.com/rss/news-releases-list.rss", 5_000),
+      fetchRss("https://www.benzinga.com/feed", 5_000),
+    ]);
+    // StockTitan links carry the ticker: /news/<TICKER>/...
+    for (const item of stockTitan) {
+      const m = /stocktitan\.net\/news\/([A-Za-z.]{1,6})\//.exec(item.url);
+      const t = m?.[1]?.toUpperCase();
+      if (t && knownTickerNames.has(t) && rememberNews(t, item)) changed.push(t);
+    }
+    for (const item of [...prn, ...benzinga]) {
+      for (const [t, name] of knownTickerNames) {
+        if (headlineNamesTicker(item.title, t, name) && rememberNews(t, item)) changed.push(t);
       }
     }
+  })();
+  try {
+    await newsWireInFlight;
   } catch {
-    news = null;
+    // Wire failure never blocks anything; rotation still runs.
+  } finally {
+    newsWireInFlight = null;
   }
+  return [...new Set(changed)];
+}
+
+/** Newest headline for the ticker (Google News RSS, the scan's
+ * per-ticker pass; the wire/rotation layer wins when fresher). */
+async function fetchLatestNews(ticker: string): Promise<{ title: string; url: string; at: Date } | null> {
+  const hit = newsCache.get(ticker);
+  if (hit && Date.now() - hit.at < 10 * 60_000) {
+    const layered = newsByTicker.get(ticker);
+    return layered && (!hit.news || layered.at.getTime() > hit.news.at.getTime()) ? layered : hit.news;
+  }
+  const items = await fetchGoogleNewsItems(ticker);
+  const named = items
+    .filter((i) => headlineNamesTicker(i.title, ticker, knownTickerNames.get(ticker)))
+    .sort((a, b) => b.at.getTime() - a.at.getTime());
+  let news: NewsItem | null = named[0] ?? null;
+  if (news) rememberNews(ticker, news);
+  const layered = newsByTicker.get(ticker);
+  if (layered && (!news || layered.at.getTime() > news.at.getTime())) news = layered;
   newsCache.set(ticker, { at: Date.now(), news });
+  newsCheckedAt.set(ticker, Date.now());
   return news;
 }
 
 async function enrichCandidate(r: RawRow & { volume: number }): Promise<PillarFields> {
-  const [quote, news] = await Promise.all([fetchWebullQuote(r.tickerId), fetchLatestNews(r.ticker)]);
+  const [quote, news] = await Promise.all([fetchWebullQuote(r.tickerId, r.ticker), fetchLatestNews(r.ticker)]);
   return {
     avgVol: quote.avgVol,
     rvol: quote.avgVol && quote.avgVol > 0 ? r.volume / quote.avgVol : null,
@@ -779,15 +1230,6 @@ async function enrichCandidate(r: RawRow & { volume: number }): Promise<PillarFi
     newsAt: news?.at ?? null,
   };
 }
-
-const EMPTY_PILLARS: PillarFields = {
-  avgVol: null,
-  rvol: null,
-  sharesOut: null,
-  newsTitle: null,
-  newsUrl: null,
-  newsAt: null,
-};
 
 // ---------- List 2 halal sources: MX / Musaffa / Zoya ----------
 //
@@ -1141,6 +1583,509 @@ export function list2VerdictFor(s: StoredSourceFields): {
 }
 
 
+// ---------- SEC SIC fallback ----------
+//
+// When Nasdaq is unreachable and a ticker has no business data
+// yet, SEC EDGAR submissions give the SIC description (industry)
+// and business-address country. Verified live Dec 18:
+// company_tickers.json (ticker->CIK) and
+// data.sec.gov/submissions/CIK##########.json (sicDescription,
+// addresses.business.country / stateOrCountry). Fetched behind
+// the tick, a few tickers at a time, persisted to the business
+// cache — never on the tick path.
+let cikByTicker: Map<string, number> | null = null;
+let cikMapAt = 0;
+let cikFetchInFlight: Promise<void> | null = null;
+
+async function ensureCikMap(): Promise<void> {
+  if (cikByTicker && Date.now() - cikMapAt < 24 * 60 * 60_000) return;
+  if (cikFetchInFlight) return cikFetchInFlight;
+  cikFetchInFlight = (async () => {
+    try {
+      const res = await fetch("https://www.sec.gov/files/company_tickers.json", {
+        headers: { "User-Agent": "Muse halal-dashboard research contact@example.com", Accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return;
+      const json = (await res.json()) as Record<string, { cik_str?: number; ticker?: string }>;
+      const map = new Map<string, number>();
+      for (const v of Object.values(json)) {
+        if (v?.ticker && typeof v.cik_str === "number") map.set(v.ticker.toUpperCase(), v.cik_str);
+      }
+      if (map.size > 1000) {
+        cikByTicker = map;
+        cikMapAt = Date.now();
+      }
+    } catch {
+      // SEC unreachable: business layer keeps what it has.
+    } finally {
+      cikFetchInFlight = null;
+    }
+  })();
+  return cikFetchInFlight;
+}
+
+const US_STATES = new Set(
+  "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC PR VI GU".split(
+    " ",
+  ),
+);
+
+/** Industry + country from one SEC submissions document.
+ * Pure — unit-tested. Country is the business-address country;
+ * a US-state address means USA; anything else stays null. */
+export function parseSecSubmissions(json: unknown): { industry: string; sic: string | null; country: string | null } {
+  const d = (json ?? {}) as {
+    sic?: string;
+    sicDescription?: string;
+    addresses?: { business?: { country?: string | null; stateOrCountry?: string | null } };
+  };
+  const biz = d.addresses?.business;
+  let country = normalizeCountry(biz?.country);
+  if (!country && biz?.stateOrCountry && US_STATES.has(biz.stateOrCountry.trim().toUpperCase())) {
+    country = "USA";
+  }
+  return {
+    industry: (d.sicDescription ?? "").trim(),
+    sic: d.sic ? String(d.sic) : null,
+    country,
+  };
+}
+
+async function fetchSecBusiness(ticker: string): Promise<boolean> {
+  await ensureCikMap();
+  const cik = cikByTicker?.get(ticker);
+  if (!cik) return false;
+  try {
+    const res = await fetch(`https://data.sec.gov/submissions/CIK${String(cik).padStart(10, "0")}.json`, {
+      headers: { "User-Agent": "Muse halal-dashboard research contact@example.com", Accept: "application/json" },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) return false;
+    const parsed = parseSecSubmissions(await res.json());
+    if (!parsed.industry && !parsed.country) return false;
+    return mergeBiz(ticker, { industry: parsed.industry, country: parsed.country, sic: parsed.sic, source: "sec" });
+  } catch {
+    return false;
+  }
+}
+
+// ---------- persisted per-ticker caches (migration 0013) ----------
+//
+// Targeted upserts of CHANGED rows only — the live tick never
+// writes the whole snapshot (D1 free-tier write limit, Dec 4).
+// Every access is best-effort: before migration 0013 is applied
+// the tables don't exist and the layers simply run from memory.
+const sourceLayerByTicker = new Map<string, StoredSourceFields>();
+let cachesLoadedPromise: Promise<void> | null = null;
+let cachesLoadedAt = 0;
+const persistedHash = new Map<string, string>();
+
+function mergeSourceLayer(ticker: string, fields: StoredSourceFields): boolean {
+  const cur = sourceLayerByTicker.get(ticker) ?? EMPTY_SOURCES;
+  const next: StoredSourceFields = { ...cur };
+  let changed = false;
+  const take = (key: "mx" | "musaffa" | "zoya") => {
+    const a = storedSource(cur, key);
+    const b = storedSource(fields, key);
+    if (b.at && (!a.at || b.at.getTime() > a.at.getTime())) {
+      if (key === "mx") {
+        next.mxStatus = b.status;
+        next.mxAt = b.at;
+      } else if (key === "musaffa") {
+        next.musaffaStatus = b.status;
+        next.musaffaAt = b.at;
+      } else {
+        next.zoyaStatus = b.status;
+        next.zoyaAt = b.at;
+      }
+      changed = true;
+    }
+  };
+  take("mx");
+  take("musaffa");
+  take("zoya");
+  if (changed) sourceLayerByTicker.set(ticker, next);
+  return changed;
+}
+
+async function ensureCachesLoaded(db: Db): Promise<void> {
+  // Reload persisted caches at most once a minute per isolate so
+  // enrichment written by other isolates (or seeded) is picked up
+  // instead of a cold isolate serving blank country/verdicts forever.
+  if (cachesLoadedPromise && Date.now() - cachesLoadedAt < 60_000) return cachesLoadedPromise;
+  cachesLoadedAt = Date.now();
+  cachesLoadedPromise = (async () => {
+    try {
+      const rows = await db.select().from(schema.tickerBusinessCache);
+      for (const r of rows) {
+        mergeBiz(r.ticker, { sector: r.sector, industry: r.industry, country: r.country, sic: r.sic, source: r.source });
+        persistedHash.set(`biz:${r.ticker}`, `${r.sector}|${r.industry}|${r.country ?? ""}|${r.sic ?? ""}`);
+      }
+    } catch {
+      // Table not migrated yet — memory layers only.
+    }
+    try {
+      const rows = await db.select().from(schema.tickerQuoteMetrics);
+      for (const r of rows) {
+        quoteMetricsByTicker.set(r.ticker, {
+          tickerId: r.tickerId,
+          avgVol10D: r.avgVol10d,
+          avgVol3M: r.avgVol3m,
+          sharesOut: r.sharesOut,
+          at: r.updatedAt.getTime(),
+        });
+        if (r.tickerId) tickerIdByTicker.set(r.ticker, r.tickerId);
+        persistedHash.set(`qm:${r.ticker}`, `${r.tickerId}|${r.avgVol10d}|${r.avgVol3m}|${r.sharesOut}`);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const rows = await db.select().from(schema.tickerSourceCache);
+      for (const r of rows) {
+        mergeSourceLayer(r.ticker, {
+          mxStatus: toSourceStatus(r.mxStatus),
+          mxAt: r.mxAt,
+          musaffaStatus: toSourceStatus(r.musaffaStatus),
+          musaffaAt: r.musaffaAt,
+          zoyaStatus: toSourceStatus(r.zoyaStatus),
+          zoyaAt: r.zoyaAt,
+        });
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const rows = await db.select().from(schema.tickerNewsCache);
+      for (const r of rows) rememberNews(r.ticker, { title: r.title, url: r.url, at: r.at });
+    } catch {
+      // ignore
+    }
+  })();
+  return cachesLoadedPromise;
+}
+
+/** Upsert only rows whose persisted hash changed. Batch sizes
+ * keep every D1 batch under ~100 bound variables (insert values
+ * + conflict-set values per row). Best-effort, never throws. */
+async function persistChanged(
+  db: Db,
+  kind: string,
+  entries: { ticker: string; hash: string; stmt: () => BatchItem<"sqlite"> }[],
+  batchSize: number,
+): Promise<void> {
+  const todo = entries.filter((e) => persistedHash.get(`${kind}:${e.ticker}`) !== e.hash);
+  if (todo.length === 0) return;
+  try {
+    await runBatches(
+      db,
+      todo.map((e) => e.stmt()),
+      batchSize,
+    );
+    for (const e of todo) persistedHash.set(`${kind}:${e.ticker}`, e.hash);
+  } catch {
+    // Migration not applied / D1 write limit: memory layer stands,
+    // next job retries (hash not recorded).
+  }
+}
+
+async function persistBusiness(db: Db, tickers: string[]): Promise<void> {
+  const entries = tickers.flatMap((t) => {
+    const e = bizLayer.get(t);
+    if (!e || (!e.sector && !e.industry && !e.country)) return [];
+    const values = {
+      ticker: t,
+      sector: e.sector,
+      industry: e.industry,
+      country: e.country,
+      sic: e.sic,
+      source: e.source,
+      updatedAt: new Date(),
+    };
+    return [
+      {
+        ticker: t,
+        hash: `${e.sector}|${e.industry}|${e.country ?? ""}|${e.sic ?? ""}`,
+        stmt: () =>
+          db
+            .insert(schema.tickerBusinessCache)
+            .values(values)
+            .onConflictDoUpdate({ target: schema.tickerBusinessCache.ticker, set: values }),
+      },
+    ];
+  });
+  await persistChanged(db, "biz", entries, 7);
+}
+
+async function persistQuoteMetrics(db: Db, tickers: string[]): Promise<void> {
+  const entries = tickers.flatMap((t) => {
+    const m = quoteMetricsByTicker.get(t);
+    if (!m) return [];
+    const values = {
+      ticker: t,
+      tickerId: m.tickerId,
+      avgVol10d: m.avgVol10D,
+      avgVol3m: m.avgVol3M,
+      sharesOut: m.sharesOut,
+      updatedAt: new Date(m.at),
+    };
+    return [
+      {
+        ticker: t,
+        hash: `${m.tickerId}|${m.avgVol10D}|${m.avgVol3M}|${m.sharesOut}`,
+        stmt: () =>
+          db
+            .insert(schema.tickerQuoteMetrics)
+            .values(values)
+            .onConflictDoUpdate({ target: schema.tickerQuoteMetrics.ticker, set: values }),
+      },
+    ];
+  });
+  await persistChanged(db, "qm", entries, 8);
+}
+
+async function persistSources(db: Db, tickers: string[]): Promise<void> {
+  const entries = tickers.flatMap((t) => {
+    const f = sourceLayerByTicker.get(t);
+    if (!f || (!f.mxAt && !f.musaffaAt && !f.zoyaAt)) return [];
+    const values = {
+      ticker: t,
+      mxStatus: f.mxStatus,
+      mxAt: f.mxAt,
+      musaffaStatus: f.musaffaStatus,
+      musaffaAt: f.musaffaAt,
+      zoyaStatus: f.zoyaStatus,
+      zoyaAt: f.zoyaAt,
+      updatedAt: new Date(),
+    };
+    return [
+      {
+        ticker: t,
+        hash: `${f.mxStatus}|${f.mxAt?.getTime()}|${f.musaffaStatus}|${f.musaffaAt?.getTime()}|${f.zoyaStatus}|${f.zoyaAt?.getTime()}`,
+        stmt: () =>
+          db
+            .insert(schema.tickerSourceCache)
+            .values(values)
+            .onConflictDoUpdate({ target: schema.tickerSourceCache.ticker, set: values }),
+      },
+    ];
+  });
+  await persistChanged(db, "src", entries, 6);
+}
+
+async function persistNews(db: Db, tickers: string[]): Promise<void> {
+  const entries = tickers.flatMap((t) => {
+    const n = newsByTicker.get(t);
+    if (!n) return [];
+    const values = { ticker: t, title: n.title, url: n.url, at: n.at, updatedAt: new Date() };
+    return [
+      {
+        ticker: t,
+        hash: `${n.at.getTime()}|${n.title}`,
+        stmt: () =>
+          db
+            .insert(schema.tickerNewsCache)
+            .values(values)
+            .onConflictDoUpdate({ target: schema.tickerNewsCache.ticker, set: values }),
+      },
+    ];
+  });
+  await persistChanged(db, "news", entries, 10);
+}
+
+/** Targeted one-row updates of the stored snapshot for tickers
+ * enriched behind the tick (halal verdicts / headlines), so a
+ * cold read shows them too. One row per statement, changed rows
+ * only — never a whole-snapshot rewrite. Best-effort. */
+async function updateStoredRowFields(
+  db: Db,
+  ticker: string,
+  set: Partial<typeof schema.scanRows.$inferInsert>,
+): Promise<void> {
+  try {
+    await db.update(schema.scanRows).set(set).where(eq(schema.scanRows.ticker, ticker));
+  } catch {
+    // Ticker may not be in the stored snapshot (manual session).
+  }
+}
+
+// ---------- behind-tick enrichment orchestrator ----------
+//
+// The live tick NEVER waits on enrichment (Dec 17/18 speed rule):
+// it serves prices from the ranking + layers and schedules this
+// job via waitUntil. Sub-jobs are individually throttled:
+//   business map (15m) · rvol10d map (12s) · news wire (5s) ·
+//   quote metrics rotation (20/job, missing first — bulk float)
+//   halal checks (max 5/job, brand-new first, 3s gap; 403/429
+//   backoff inside fetchSourceVerdict; failed = check, never
+//   halal) · SEC fallback (5/job) · per-ticker news rotation
+//   (6/job, stalest first). Everything persists by targeted
+//   upsert of changed rows only.
+type EnrichRow = { ticker: string; name: string; tickerId?: number };
+let enrichJobInFlight = false;
+let lastEnrichJobAt = 0;
+let lastHalalJobAt = 0;
+let lastSecJobAt = 0;
+let lastNewsRotationAt = 0;
+
+function scheduleEnrichment(ctx: Ctx, rows: EnrichRow[]): void {
+  for (const r of rows) {
+    knownTickerNames.set(r.ticker, r.name);
+    if (r.tickerId) tickerIdByTicker.set(r.ticker, r.tickerId);
+  }
+  if (enrichJobInFlight) return;
+  if (Date.now() - lastEnrichJobAt < 900) return;
+  enrichJobInFlight = true;
+  lastEnrichJobAt = Date.now();
+  const job = runEnrichmentJob(ctx, rows)
+    .catch(() => undefined)
+    .finally(() => {
+      enrichJobInFlight = false;
+    });
+  if (ctx.waitUntil) ctx.waitUntil(job);
+  else void job;
+}
+
+async function runEnrichmentJob(ctx: Ctx, rows: EnrichRow[]): Promise<void> {
+  const db = ctx.db;
+  // Whole-job budget: waitUntil work must finish well inside the
+  // Worker's limits; unfinished steps resume on the next tick.
+  const jobDeadline = Date.now() + 18_000;
+  await ensureCachesLoaded(db);
+  const tickers = rows.map((r) => r.ticker);
+
+  // Fast bulk layers first (each internally throttled/cached).
+  await Promise.allSettled([refreshBusinessMap(), refreshRvolMap()]);
+  const wireChanged = await refreshNewsWire().catch(() => [] as string[]);
+  if (wireChanged.length > 0) {
+    await persistNews(db, wireChanged);
+    for (const t of wireChanged) {
+      const n = newsByTicker.get(t);
+      if (n) await updateStoredRowFields(db, t, { newsTitle: n.title, newsUrl: n.url, newsAt: n.at });
+    }
+  }
+  await persistBusiness(db, tickers);
+  if (Date.now() > jobDeadline) return;
+
+  // The four rotations run in parallel (different hosts), so a
+  // job takes as long as its slowest step, not the sum.
+  const quoteStep = async () => {
+    // Quote metrics: bulk float / avgVol for every row, missing
+    // first. 20 per job at 10-way parallel.
+    const needQuote = rows
+      .filter((r) => {
+        const m = quoteMetricsByTicker.get(r.ticker);
+        return !m || Date.now() - m.at > 6 * 60 * 60_000;
+      })
+      .slice(0, 20);
+    if (needQuote.length === 0) return;
+    for (let i = 0; i < needQuote.length; i += 10) {
+      await Promise.allSettled(
+        needQuote
+          .slice(i, i + 10)
+          .map((r) => fetchWebullQuoteMetrics(r.ticker, r.tickerId ?? tickerIdByTicker.get(r.ticker) ?? 0)),
+      );
+    }
+    await persistQuoteMetrics(
+      db,
+      needQuote.map((r) => r.ticker),
+    );
+  };
+
+  const halalStep = async () => {
+    // Brand-new tickers first, then due re-checks; max ~5 per
+    // job, 3s between jobs (sources rate-limit bursts).
+    if (Date.now() - lastHalalJobAt < 3_000) return;
+    const due = rows
+      .map((r) => ({ r, prev: sourceLayerByTicker.get(r.ticker) ?? EMPTY_SOURCES }))
+      .filter(({ prev }) => HALAL_SOURCES.some(({ key }) => sourceNeedsCheck(storedSource(prev, key))))
+      .sort((a, b) => {
+        const aNew = !a.prev.mxAt && !a.prev.musaffaAt && !a.prev.zoyaAt ? 0 : 1;
+        const bNew = !b.prev.mxAt && !b.prev.musaffaAt && !b.prev.zoyaAt ? 0 : 1;
+        return aNew - bNew;
+      })
+      .slice(0, 5);
+    if (due.length === 0) return;
+    lastHalalJobAt = Date.now();
+    const checked: string[] = [];
+    await Promise.allSettled(
+      due.map(async ({ r, prev }) => {
+        const fresh = await checkHalalSources(r.ticker, prev);
+        if (mergeSourceLayer(r.ticker, fresh)) {
+          checked.push(r.ticker);
+          const f = sourceLayerByTicker.get(r.ticker)!;
+          await updateStoredRowFields(db, r.ticker, {
+            mxStatus: f.mxStatus,
+            mxAt: f.mxAt,
+            musaffaStatus: f.musaffaStatus,
+            musaffaAt: f.musaffaAt,
+            zoyaStatus: f.zoyaStatus,
+            zoyaAt: f.zoyaAt,
+          });
+        }
+      }),
+    );
+    if (checked.length > 0) await persistSources(db, checked);
+  };
+
+  const secStep = async () => {
+    // SEC SIC/country fallback for tickers still missing data:
+    // 15 per job in parallel (SEC allows ~10 req/s with a UA;
+    // jobs are single-flight and at least ~1s apart).
+    if (Date.now() - lastSecJobAt < 2_000) return;
+    const needSec = rows
+      .filter((r) => {
+        const b = bizFor(r.ticker);
+        return !b.industry || !b.country;
+      })
+      .slice(0, 15);
+    if (needSec.length === 0) return;
+    lastSecJobAt = Date.now();
+    const got: string[] = [];
+    await Promise.allSettled(
+      needSec.map(async (r) => {
+        if (await fetchSecBusiness(r.ticker)) got.push(r.ticker);
+      }),
+    );
+    if (got.length > 0) await persistBusiness(db, got);
+  };
+
+  const newsStep = async () => {
+    // Per-ticker news rotation: stalest-checked first, 6 per job.
+    if (Date.now() - lastNewsRotationAt < 3_000) return;
+    lastNewsRotationAt = Date.now();
+    const targets = [...rows]
+      .sort((a, b) => (newsCheckedAt.get(a.ticker) ?? 0) - (newsCheckedAt.get(b.ticker) ?? 0))
+      .slice(0, 6);
+    const changed: string[] = [];
+    await Promise.allSettled(
+      targets.map(async (r) => {
+        const before = newsByTicker.get(r.ticker)?.at.getTime() ?? 0;
+        await fetchTickerNewsItems(r.ticker, r.name);
+        const after = newsByTicker.get(r.ticker);
+        if (after && after.at.getTime() > before) {
+          changed.push(r.ticker);
+          await updateStoredRowFields(db, r.ticker, {
+            newsTitle: after.title,
+            newsUrl: after.url,
+            newsAt: after.at,
+          });
+        }
+      }),
+    );
+    if (changed.length > 0) await persistNews(db, changed);
+  };
+
+  await Promise.race([
+    Promise.allSettled([quoteStep(), halalStep(), secStep(), newsStep()]),
+    new Promise((resolve) => {
+      const t = setTimeout(resolve, Math.max(0, jobDeadline - Date.now()));
+      (t as unknown as { unref?: () => void }).unref?.();
+    }),
+  ]);
+}
+
 /** Full-row values for one scan row, as stored in D1. */
 function scanRowValues(c: CleanRow) {
   return {
@@ -1359,6 +2304,10 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
   // the final update write still fits the Worker's ~30s budget);
   // the core snapshot below is NOT time-boxed — it must land.
   const enrichDeadline = startedAt + SCAN_ENRICH_DEADLINE_MS;
+  // Seed the in-memory layers from the persisted caches (best-
+  // effort reads) so business/country/verdicts/news can never
+  // blank even on a cold isolate with Nasdaq unreachable.
+  await ensureCachesLoaded(db).catch(() => undefined);
   const picked = webullRankType(new Date());
   const candidates: WebullRankType[] = [picked, "1d", "preMarket", "afterMarket"].filter(
     (v, i, a) => a.indexOf(v) === i,
@@ -1395,18 +2344,14 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
     throw err;
   }
 
-  // Business data for the screen. If the screener is unreachable the scan
-  // still stores — every row just classifies 'unknown' (never clean).
-  let bizMap = new Map<string, BizInfo>();
-  try {
-    bizMap = await fetchBusinessMap();
-  } catch (e) {
-    // Diagnostic only: the scan continues on an empty map (every row
-    // 'unknown'), so this record is overwritten by the scan's final
-    // outcome — it only survives if the scan dies right after this.
-    await recordScanDiag(db, "business_map", scanErrorMessage(e));
-    bizMap = new Map();
-  }
+  // Business data for the screen, LAYERED so it cannot blank
+  // (Dec 17/18 bug): the Nasdaq map refresh is raced at 6s — a
+  // hanging screener never stalls the core snapshot — and rows
+  // fall back to the persisted/per-ticker layer and the previous
+  // snapshot's sector/industry below. A failed fetch serves the
+  // stale map with backoff; it never stores blanks over knowns.
+  const bizMap =
+    (await raceDeadline(refreshBusinessMap(), Date.now() + 6_000)) ?? businessMapSnapshot();
 
   let overrideRows: (typeof schema.businessOverrides.$inferSelect)[];
   try {
@@ -1425,9 +2370,20 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
   // screen runs per row.
   const totalInRange = ranked.filter((r) => r.price >= 1 && r.price <= 20).length;
   const screened = ranked.slice(0, MAX_STORED_ROWS).map((r) => {
-    const biz = bizMap.get(r.ticker) ?? { sector: "", industry: "" };
+    knownTickerNames.set(r.ticker, r.name);
+    if (r.tickerId) tickerIdByTicker.set(r.ticker, r.tickerId);
+    const fromMap = bizMap.get(r.ticker);
+    if (fromMap) mergeBiz(r.ticker, { ...fromMap, source: "nasdaq" });
+    const biz = bizFor(r.ticker);
     const verdict = classifyBusiness(r.ticker, r.name, biz.sector, biz.industry, overrideMap.get(r.ticker));
-    return { r, sector: biz.sector, industry: biz.industry, businessStatus: verdict.status, businessReason: verdict.reason };
+    return {
+      r,
+      sector: biz.sector,
+      industry: biz.industry,
+      country: biz.country,
+      businessStatus: verdict.status,
+      businessReason: verdict.reason,
+    };
   });
 
   // The previous snapshot's halal-source verdicts, loaded BEFORE the
@@ -1445,6 +2401,47 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
     await recordScanDiag(db, "d1_reads", scanErrorMessage(e));
     throw e;
   }
+  // Anti-blanking: any screened row still missing sector/industry
+  // inherits the previous snapshot's stored values (and the layer
+  // learns them), then re-classifies. Blank never overwrites known.
+  const prevByTicker = new Map(prevRows.map((r) => [r.ticker, r]));
+  for (const entry of screened) {
+    const prev = prevByTicker.get(entry.r.ticker);
+    if (prev && (prev.sector || prev.industry)) {
+      mergeBiz(entry.r.ticker, { sector: prev.sector, industry: prev.industry, source: "snapshot" });
+    }
+    if (!entry.industry || !entry.country) {
+      const biz = bizFor(entry.r.ticker);
+      if (biz.industry && biz.industry !== entry.industry) {
+        entry.sector = biz.sector || entry.sector;
+        entry.industry = biz.industry;
+        const verdict = classifyBusiness(
+          entry.r.ticker,
+          entry.r.name,
+          entry.sector,
+          entry.industry,
+          overrideMap.get(entry.r.ticker),
+        );
+        entry.businessStatus = verdict.status;
+        entry.businessReason = verdict.reason;
+      }
+      entry.country = entry.country ?? biz.country;
+    }
+    // Seed source/news layers from the stored snapshot.
+    if (prev) {
+      mergeSourceLayer(entry.r.ticker, {
+        mxStatus: toSourceStatus(prev.mxStatus),
+        mxAt: prev.mxAt,
+        musaffaStatus: toSourceStatus(prev.musaffaStatus),
+        musaffaAt: prev.musaffaAt,
+        zoyaStatus: toSourceStatus(prev.zoyaStatus),
+        zoyaAt: prev.zoyaAt,
+      });
+      if (prev.newsTitle && prev.newsUrl && prev.newsAt) {
+        rememberNews(entry.r.ticker, { title: prev.newsTitle, url: prev.newsUrl, at: prev.newsAt });
+      }
+    }
+  }
   const prevSourceMap = new Map(
     prevRows.map((r) => [
       r.ticker,
@@ -1458,6 +2455,19 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
       } as StoredSourceFields,
     ]),
   );
+  // The persisted source layer may be fresher than the snapshot
+  // (behind-tick checks); it wins per source by timestamp.
+  for (const [ticker, layered] of sourceLayerByTicker) {
+    const cur = prevSourceMap.get(ticker);
+    if (!cur) {
+      prevSourceMap.set(ticker, layered);
+    } else {
+      const merged = { ...cur };
+      mergeSourceLayer(ticker, cur);
+      Object.assign(merged, sourceLayerByTicker.get(ticker));
+      prevSourceMap.set(ticker, merged);
+    }
+  }
   // Previous snapshot's headlines, for carry-over when a ticker
   // gets no fresh headline on this scan (past the news cap/budget,
   // or Google answered nothing) — same stand-in rule as the
@@ -1477,23 +2487,41 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
   // lands even if enrichment is cut short by the deadline below.
   // The core rows carry EMPTY_PILLARS (unchecked, never passed);
   // the enrichment phase writes back only the rows it changes.
-  const coreRows: CleanRow[] = screened.map((s) => ({
-    ticker: s.r.ticker,
-    name: s.r.name,
-    price: s.r.price,
-    change: s.r.change,
-    pctChange: s.r.pctChange,
-    volume: s.r.volume,
-    marketCap: s.r.marketCap,
-    nasdaqPath: s.r.nasdaqPath,
-    sector: s.sector,
-    industry: s.industry,
-    businessStatus: s.businessStatus,
-    businessReason: s.businessReason,
-    ...EMPTY_PILLARS,
-    ...(prevNewsMap.get(s.r.ticker) ?? { newsTitle: null, newsUrl: null, newsAt: null }),
-    ...(prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
-  }));
+  const coreRows: CleanRow[] = screened.map((s) => {
+    const prev = prevByTicker.get(s.r.ticker);
+    const metrics = quoteMetricsByTicker.get(s.r.ticker);
+    const avgVol = metrics ? (metrics.avgVol3M ?? metrics.avgVol10D) : (prev?.avgVol ?? null);
+    const layeredNews = newsByTicker.get(s.r.ticker);
+    const prevNews = prevNewsMap.get(s.r.ticker);
+    const news =
+      layeredNews && (!prevNews?.newsAt || layeredNews.at.getTime() > prevNews.newsAt.getTime())
+        ? { newsTitle: layeredNews.title, newsUrl: layeredNews.url, newsAt: layeredNews.at }
+        : (prevNews ?? { newsTitle: null, newsUrl: null, newsAt: null });
+    return {
+      ticker: s.r.ticker,
+      tickerId: s.r.tickerId,
+      country: s.country,
+      name: s.r.name,
+      price: s.r.price,
+      change: s.r.change,
+      pctChange: s.r.pctChange,
+      volume: s.r.volume,
+      marketCap: s.r.marketCap,
+      nasdaqPath: s.r.nasdaqPath,
+      sector: s.sector,
+      industry: s.industry,
+      businessStatus: s.businessStatus,
+      businessReason: s.businessReason,
+      // Pillar inputs carry over (metrics layer / previous
+      // snapshot) instead of blanking to unchecked every scan;
+      // enrichment below refreshes the candidates.
+      avgVol,
+      rvol: avgVol && avgVol > 0 ? s.r.volume / avgVol : (prev?.rvol ?? null),
+      sharesOut: metrics?.sharesOut ?? prev?.sharesOut ?? null,
+      ...news,
+      ...(prevSourceMap.get(s.r.ticker) ?? EMPTY_SOURCES),
+    };
+  });
   try {
     await storeSnapshot(db, coreRows, { totalInRange, gainersCount: ranked.length, source: usedRank });
   } catch (e) {
@@ -1516,6 +2544,12 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
     // business-clean (List 1's rule) or halal on MX / Musaffa / Zoya in
     // the previous snapshot (List 2's rule) — so only they pay for the
     // extra per-ticker fetches (top 30, in Webull's order).
+    // Bulk display layers refresh inside the enrichment budget:
+    // Webull rvol10d map + news wire (both stale-on-failure).
+    await raceDeadline(
+      Promise.allSettled([refreshRvolMap(), refreshNewsWire()]),
+      enrichDeadline,
+    );
     const gainMin = pillarGainThreshold(usedRank);
     const candidateTickers = new Set(
       screened
@@ -1662,13 +2696,42 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
       };
       return {
         ...c,
-        ...(enriched ?? EMPTY_PILLARS),
+        ...(enriched ?? {
+          avgVol: c.avgVol,
+          rvol: c.rvol,
+          sharesOut: c.sharesOut,
+          newsTitle: c.newsTitle,
+          newsUrl: c.newsUrl,
+          newsAt: c.newsAt,
+        }),
         ...news,
         ...sources,
       };
     });
     const changedRows = mergedRows.filter((m, i) => enrichmentChanged(coreRows[i]!, m));
     await updateSnapshotRows(db, changedRows);
+    // Persist layered caches (changed rows only) so the next cold
+    // isolate starts warm. Best-effort; hash-gated in persist*.
+    const rankedTickers = coreRows.map((c) => c.ticker);
+    for (const m of mergedRows) {
+      mergeSourceLayer(m.ticker, {
+        mxStatus: m.mxStatus,
+        mxAt: m.mxAt,
+        musaffaStatus: m.musaffaStatus,
+        musaffaAt: m.musaffaAt,
+        zoyaStatus: m.zoyaStatus,
+        zoyaAt: m.zoyaAt,
+      });
+      if (m.newsTitle && m.newsUrl && m.newsAt) {
+        rememberNews(m.ticker, { title: m.newsTitle, url: m.newsUrl, at: m.newsAt });
+      }
+    }
+    await Promise.allSettled([
+      persistBusiness(db, rankedTickers),
+      persistSources(db, rankedTickers),
+      persistNews(db, rankedTickers),
+      persistQuoteMetrics(db, rankedTickers),
+    ]);
   } catch (e) {
     // Diagnostic (Dec 7): the core snapshot is already stored
     // at this point, so an enrichment failure only costs the
@@ -1726,35 +2789,43 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
 // dashboards; if Webull ever answers 429 the floor doubles (up to
 // 6s) and decays back toward 0.4s on each success, so the poll backs
 // off to the fastest interval that stays stable instead of failing.
-let liveTickInFlight: Promise<Snapshot | null> | null = null;
-let lastLiveTickAt = 0;
-let liveTickMinGapMs = 400;
-const LIVE_TICK_MIN_GAP_MS = 400;
+// Per-session tick state (Dec 18 session buttons): auto-pick by
+// ET is the default; a manually picked session (Pre-market /
+// Today / After) is served live from its own Webull ranking and
+// NEVER overwrites the stored auto snapshot or lastGoodSnapshot.
+const liveTickInFlight = new Map<WebullRankType, Promise<Snapshot | null>>();
+const lastLiveTickStartedAt = new Map<WebullRankType, number>();
+const lastSnapshotBySession = new Map<WebullRankType, Snapshot>();
+// Shared-cache rule for many visitors (Dec 18): ONE in-flight
+// ranking fetch per session serves every concurrent tick
+// (single-flight), and a session's ranking is re-fetched at most
+// ~once per second no matter how many visitors poll — everyone
+// else reads the shared in-memory snapshot. 429s widen the gap.
+let liveTickMinGapMs = 1_000;
+const LIVE_TICK_MIN_GAP_MS = 1_000;
 const LIVE_TICK_MAX_GAP_MS = 6_000;
 
-/** Build a fresh dashboard snapshot from the live Webull ranking.
- * NEVER writes to D1: it reads the previous snapshot (D1 read, or
- * the in-memory lastGoodSnapshot when D1 can't be read), carries
- * over its enrichment, and returns the new snapshot in memory.
- * Returns null when a tick was skipped by the gap floor and there
- * is no in-memory snapshot to serve — the caller then falls back
- * to reading the stored snapshot from D1. */
-async function fetchLiveTick(ctx: Ctx): Promise<Snapshot | null> {
-  if (liveTickInFlight) return liveTickInFlight;
-  if (Date.now() - lastLiveTickAt < liveTickMinGapMs) return lastGoodSnapshot;
-  liveTickInFlight = (async (): Promise<Snapshot | null> => {
+/** Build a fresh dashboard snapshot from the live Webull ranking
+ * for one session. NEVER writes the snapshot to D1 and never
+ * waits on enrichment: rows are built from the ranking + the
+ * in-memory layers (business/country, quote metrics, halal
+ * verdicts, headlines), and enrichment is scheduled behind the
+ * tick via waitUntil. Returns null when a tick was skipped by
+ * the gap floor and there is no in-memory snapshot to serve. */
+async function fetchLiveTick(ctx: Ctx, session?: WebullRankType): Promise<Snapshot | null> {
+  const picked = session ?? webullRankType(new Date());
+  const inFlight = liveTickInFlight.get(picked);
+  if (inFlight) return inFlight;
+  if (Date.now() - (lastLiveTickStartedAt.get(picked) ?? 0) < liveTickMinGapMs) {
+    return lastSnapshotBySession.get(picked) ?? (picked === webullRankType(new Date()) ? lastGoodSnapshot : null);
+  }
+  lastLiveTickStartedAt.set(picked, Date.now());
+  const job = (async (): Promise<Snapshot | null> => {
     try {
-      // First successful rank type only: the session's own list.
-      // (The full scan keeps its fallback across rank types; a tick
-      // that finds its session list empty just serves the stored
-      // snapshot instead of trying every list.)
-      const picked = webullRankType(new Date());
       let ranked: RawRow[];
       try {
         ranked = await fetchWebullRanking(picked, 8_000);
       } catch (e) {
-        // Rate-limited: widen the floor so the next ticks slow down
-        // instead of hammering a throttled endpoint.
         if (e instanceof Error && /returned 429/.test(e.message)) {
           liveTickMinGapMs = Math.min(LIVE_TICK_MAX_GAP_MS, liveTickMinGapMs * 2);
         }
@@ -1763,43 +2834,63 @@ async function fetchLiveTick(ctx: Ctx): Promise<Snapshot | null> {
       if (ranked.length === 0) {
         throw new Error("Webull Top Gainers returned no rows");
       }
-      const usedRank = picked;
-      // Healthy tick: ease the floor back toward the fast 0.4s.
       if (liveTickMinGapMs > LIVE_TICK_MIN_GAP_MS) {
         liveTickMinGapMs = Math.max(LIVE_TICK_MIN_GAP_MS, liveTickMinGapMs / 2);
       }
 
       const db = ctx.db;
-      // Previous snapshot: a D1 READ (cheap; unaffected by the
-      // row-write limit). If D1 can't be read, use the in-memory
-      // copy held in this isolate — the tick still serves fresh
-      // prices either way.
+      // Previous stored snapshot: a D1 READ (cheap; unaffected by
+      // the row-write limit), plus the persisted caches seeding
+      // the layers. Neither waits on enrichment fetches.
       let prev: Snapshot | null = null;
       try {
-        prev = await loadSnapshotFromDb(db);
+        prev = await loadSnapshotShared(db);
       } catch {
         prev = lastGoodSnapshot;
       }
+      await ensureCachesLoaded(db).catch(() => undefined);
+      businessMapSnapshot(); // kick Nasdaq refresh behind the tick if stale
       const prevByTicker = new Map((prev?.rows ?? []).map((r) => [r.ticker, r]));
       const overrideMap = new Map(
         (prev?.overrides ?? []).map((o) => [o.ticker, { status: o.status, reason: o.reason }]),
       );
-      const bizMap =
-        bizCache && Date.now() - bizCache.at < 15 * 60_000 ? bizCache.map : new Map<string, BizInfo>();
 
-      // The whole ranking is kept, unfiltered by price (neither
-      // list has a price rule); totalInRange keeps counting the
-      // $1-$20 names as a stored stat only — nothing filters on it.
       const totalInRange = ranked.filter((r) => r.price >= 1 && r.price <= 20).length;
       const top: CleanRow[] = ranked.slice(0, MAX_STORED_ROWS).map((r) => {
+        knownTickerNames.set(r.ticker, r.name);
+        if (r.tickerId) tickerIdByTicker.set(r.ticker, r.tickerId);
         const prevRow = prevByTicker.get(r.ticker);
-        const biz =
-          bizMap.get(r.ticker) ??
-          (prevRow ? { sector: prevRow.sector, industry: prevRow.industry } : { sector: "", industry: "" });
+        if (prevRow && (prevRow.sector || prevRow.industry)) {
+          mergeBiz(r.ticker, { sector: prevRow.sector, industry: prevRow.industry, source: "snapshot" });
+        }
+        const biz = bizFor(r.ticker);
         const verdict = classifyBusiness(r.ticker, r.name, biz.sector, biz.industry, overrideMap.get(r.ticker));
-        const avgVol = prevRow?.avgVol ?? null;
+        const metrics = quoteMetricsByTicker.get(r.ticker);
+        const avgVol = metrics ? (metrics.avgVol3M ?? metrics.avgVol10D) : (prevRow?.avgVol ?? null);
+        const layeredNews = newsByTicker.get(r.ticker);
+        const news =
+          layeredNews && (!prevRow?.newsAt || layeredNews.at.getTime() > prevRow.newsAt.getTime())
+            ? { newsTitle: layeredNews.title, newsUrl: layeredNews.url, newsAt: layeredNews.at }
+            : {
+                newsTitle: prevRow?.newsTitle ?? null,
+                newsUrl: prevRow?.newsUrl ?? null,
+                newsAt: prevRow?.newsAt ?? null,
+              };
+        const sources = sourceLayerByTicker.get(r.ticker) ??
+          (prevRow
+            ? {
+                mxStatus: toSourceStatus(prevRow.mxStatus),
+                mxAt: prevRow.mxAt,
+                musaffaStatus: toSourceStatus(prevRow.musaffaStatus),
+                musaffaAt: prevRow.musaffaAt,
+                zoyaStatus: toSourceStatus(prevRow.zoyaStatus),
+                zoyaAt: prevRow.zoyaAt,
+              }
+            : EMPTY_SOURCES);
         return {
           ticker: r.ticker,
+          tickerId: r.tickerId,
+          country: biz.country,
           name: r.name,
           price: r.price,
           change: r.change,
@@ -1813,43 +2904,38 @@ async function fetchLiveTick(ctx: Ctx): Promise<Snapshot | null> {
           businessReason: verdict.reason,
           avgVol,
           rvol: avgVol && avgVol > 0 ? r.volume / avgVol : (prevRow?.rvol ?? null),
-          sharesOut: prevRow?.sharesOut ?? null,
-          newsTitle: prevRow?.newsTitle ?? null,
-          newsUrl: prevRow?.newsUrl ?? null,
-          newsAt: prevRow?.newsAt ?? null,
-          // MX / Musaffa / Zoya verdicts only change when a source
-          // re-screens (about quarterly) — ticks carry them over;
-          // the full scan refreshes them.
-          mxStatus: prevRow ? toSourceStatus(prevRow.mxStatus) : "unknown",
-          mxAt: prevRow?.mxAt ?? null,
-          musaffaStatus: prevRow ? toSourceStatus(prevRow.musaffaStatus) : "unknown",
-          musaffaAt: prevRow?.musaffaAt ?? null,
-          zoyaStatus: prevRow ? toSourceStatus(prevRow.zoyaStatus) : "unknown",
-          zoyaAt: prevRow?.zoyaAt ?? null,
+          sharesOut: metrics?.sharesOut ?? prevRow?.sharesOut ?? null,
+          ...news,
+          ...sources,
         };
       });
 
       const snap: Snapshot = {
         asOf: new Date(),
-        // Carry the stored scan's time forward: the client watches
-        // this to know a background Refresh landed.
         scanAsOf: prev?.scanAsOf ?? prev?.asOf ?? null,
         totalInRange,
         gainersCount: ranked.length,
-        source: usedRank,
+        source: picked,
         rows: top,
         halalTickers: prev?.halalTickers ?? [],
         starredTickers: prev?.starredTickers ?? [],
         overrides: prev?.overrides ?? [],
       };
-      lastGoodSnapshot = snap;
-      lastLiveTickAt = Date.now();
+      lastSnapshotBySession.set(picked, snap);
+      // Only the auto session owns lastGoodSnapshot; a manually
+      // picked session never overwrites the auto snapshot.
+      if (picked === webullRankType(new Date())) lastGoodSnapshot = snap;
+      scheduleEnrichment(
+        ctx,
+        top.map((r) => ({ ticker: r.ticker, name: r.name, tickerId: r.tickerId })),
+      );
       return snap;
     } finally {
-      liveTickInFlight = null;
+      liveTickInFlight.delete(picked);
     }
   })();
-  return liveTickInFlight;
+  liveTickInFlight.set(picked, job);
+  return job;
 }
 
 const overrideOut = z.object({
@@ -1894,6 +2980,26 @@ type Snapshot = {
  * refreshes it from the fresh Webull ranking; every dashboard read
  * refreshes it from D1. It is the fallback when D1 can't be read. */
 let lastGoodSnapshot: Snapshot | null = null;
+
+// Shared D1 snapshot read: concurrent visitors coalesce into one
+// load, and the result is reused for ~800ms, so a crowd polling
+// every second does not multiply D1 reads either. (Per-isolate
+// memory; D1 itself is the cross-isolate shared layer.)
+let snapshotLoadInFlight: Promise<Snapshot> | null = null;
+let snapshotCache: { at: number; snap: Snapshot } | null = null;
+async function loadSnapshotShared(db: Db): Promise<Snapshot> {
+  if (snapshotCache && Date.now() - snapshotCache.at < 800) return snapshotCache.snap;
+  if (snapshotLoadInFlight) return snapshotLoadInFlight;
+  snapshotLoadInFlight = loadSnapshotFromDb(db)
+    .then((snap) => {
+      snapshotCache = { at: Date.now(), snap };
+      return snap;
+    })
+    .finally(() => {
+      snapshotLoadInFlight = null;
+    });
+  return snapshotLoadInFlight;
+}
 
 /** Read the stored snapshot from D1. Reads only — no writes. */
 async function loadSnapshotFromDb(db: Db): Promise<Snapshot> {
@@ -1952,15 +3058,31 @@ async function loadSnapshotFromDb(db: Db): Promise<Snapshot> {
 /** Render the dashboard JSON from any snapshot — stored (D1) or
  * freshly built in memory by a live tick. Pure computation: no
  * network, no D1 access of any kind. */
+export const DASHBOARD_VERSION = "mts-2026-12-18.1";
+
 function buildDashboardFromSnapshot(snap: Snapshot) {
-  lastGoodSnapshot = snap;
+  // A manually picked session never overwrites the auto snapshot.
+  if (snap.source === webullRankType(new Date())) lastGoodSnapshot = snap;
   const halalSet = new Set(snap.halalTickers);
   const starSet = new Set(snap.starredTickers);
   const gainThreshold = pillarGainThreshold(snap.source);
   const nowMs = Date.now();
   const overrideMap = new Map(snap.overrides.map((o) => [o.ticker, { status: o.status, reason: o.reason }]));
   const toOut = (r: SnapshotRow): ScanRowOut => {
-    const l2 = list2VerdictFor({
+    knownTickerNames.set(r.ticker, r.name);
+    // Read-time layering (Dec 18): a stored row blanked by the
+    // Nasdaq outage is healed from the business layer (persisted
+    // cache / Nasdaq map / SEC) on every read — no new scan
+    // needed. Non-empty stored values are never overwritten.
+    if (r.sector || r.industry) {
+      mergeBiz(r.ticker, { sector: r.sector, industry: r.industry, country: r.country, source: "snapshot" });
+    }
+    const biz = bizFor(r.ticker);
+    const sector = r.sector || biz.sector;
+    const industry = r.industry || biz.industry;
+    const displayCountry = normalizeCountry(r.country) ?? biz.country;
+    // Halal verdicts: fresher of stored row vs persisted layer.
+    mergeSourceLayer(r.ticker, {
       mxStatus: toSourceStatus(r.mxStatus),
       mxAt: r.mxAt,
       musaffaStatus: toSourceStatus(r.musaffaStatus),
@@ -1968,14 +3090,34 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
       zoyaStatus: toSourceStatus(r.zoyaStatus),
       zoyaAt: r.zoyaAt,
     });
-    // READ-TIME RE-SCREEN (user, Dec 7 — the JBS fix): the business
-    // verdict is re-run over EVERY stored row on every read from the
-    // row's own sector/industry/name + the user's overrides, instead
-    // of trusting the verdict stored at scan time. A name whose rule
-    // changed after it was stored (JBS: pork processor, stored
-    // 'clean' before the meat rule) is filtered out immediately,
-    // with no new scan needed. Overrides still win either way.
-    const screened = classifyBusiness(r.ticker, r.name, r.sector, r.industry, overrideMap.get(r.ticker));
+    const sources = sourceLayerByTicker.get(r.ticker) ?? EMPTY_SOURCES;
+    const l2 = list2VerdictFor(sources);
+    // READ-TIME RE-SCREEN (Dec 7 JBS fix, kept): verdict re-run
+    // over the layered sector/industry/name + overrides.
+    const screened = classifyBusiness(r.ticker, r.name, sector, industry, overrideMap.get(r.ticker));
+    // Quote metrics layer: bulk float + avgVol for every row.
+    const metrics = quoteMetricsByTicker.get(r.ticker);
+    const avgVol = r.avgVol ?? (metrics ? (metrics.avgVol3M ?? metrics.avgVol10D) : null);
+    const rvol = avgVol && avgVol > 0 ? r.volume / avgVol : r.rvol;
+    // displaySharesOut bulk fallback: Webull marketValue / price
+    // is shares outstanding (verified Dec 18: JUNS marketValue
+    // 4,208,982 / $3.192 = 1,318,521 = totalShares) until the
+    // quote-metrics rotation lands the exact figure.
+    const displaySharesOut =
+      metrics?.sharesOut ??
+      r.sharesOut ??
+      (r.marketCap > 0 && r.price > 0 ? Math.round(r.marketCap / r.price) : null);
+    const sharesOut = r.sharesOut ?? displaySharesOut;
+    const dispRvol = displayRvolFor(r.ticker, r.volume);
+    // Headline: fresher of stored row vs wire/rotation layer.
+    const layeredNews = newsByTicker.get(r.ticker);
+    const news =
+      layeredNews && (!r.newsAt || layeredNews.at.getTime() > r.newsAt.getTime())
+        ? layeredNews
+        : r.newsTitle && r.newsAt
+          ? { title: r.newsTitle, url: r.newsUrl ?? "", at: r.newsAt }
+          : null;
+    const newsRating = news ? rateNews(news.title) : null;
     const out: ScanRowOut = {
       ticker: r.ticker,
       name: r.name,
@@ -1985,26 +3127,31 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
       volume: r.volume,
       marketCap: r.marketCap,
       nasdaqUrl: `https://www.nasdaq.com${r.nasdaqPath}`,
-      sector: r.sector,
-      industry: r.industry,
+      sector,
+      industry,
       businessStatus: screened.status,
       businessReason: screened.reason,
       inHalalList: halalSet.has(r.ticker),
       starred: starSet.has(r.ticker),
-      avgVol: r.avgVol,
-      rvol: r.rvol,
-      sharesOut: r.sharesOut,
-      newsTitle: r.newsTitle,
-      newsUrl: r.newsUrl,
-      newsAt: r.newsAt ? r.newsAt.toISOString() : null,
-      newsRating: r.newsTitle ? rateNews(r.newsTitle) : null,
+      avgVol,
+      rvol,
+      sharesOut,
+      newsTitle: news?.title ?? null,
+      newsUrl: news?.url ?? null,
+      newsAt: news ? news.at.toISOString() : null,
+      newsRating,
+      displaySharesOut,
+      displayRvol: dispRvol.value,
+      displayRvolEstimated: dispRvol.estimated,
+      displayCountry,
+      newsHot: newsRating === "up" && news != null && nowMs - news.at.getTime() < 60 * 60_000 && news.at.getTime() <= nowMs + 5 * 60_000,
       pillarsPassed: 0,
-      mxStatus: toSourceStatus(r.mxStatus),
-      mxAt: r.mxAt ? r.mxAt.toISOString() : null,
-      musaffaStatus: toSourceStatus(r.musaffaStatus),
-      musaffaAt: r.musaffaAt ? r.musaffaAt.toISOString() : null,
-      zoyaStatus: toSourceStatus(r.zoyaStatus),
-      zoyaAt: r.zoyaAt ? r.zoyaAt.toISOString() : null,
+      mxStatus: sources.mxStatus,
+      mxAt: sources.mxAt ? sources.mxAt.toISOString() : null,
+      musaffaStatus: sources.musaffaStatus,
+      musaffaAt: sources.musaffaAt ? sources.musaffaAt.toISOString() : null,
+      zoyaStatus: sources.zoyaStatus,
+      zoyaAt: sources.zoyaAt ? sources.zoyaAt.toISOString() : null,
       halalSources: l2.halalSources,
       list2Verdict: l2.verdict,
       list2Reason: l2.reason,
@@ -2015,7 +3162,7 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
         pctChange: out.pctChange,
         rvol: out.rvol,
         sharesOut: out.sharesOut,
-        newsAtMs: r.newsAt ? r.newsAt.getTime() : null,
+        newsAtMs: news ? news.at.getTime() : null,
       },
       gainThreshold,
       nowMs,
@@ -2053,6 +3200,13 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
     asOf: snap.asOf ? snap.asOf.toISOString() : null,
     scanAsOf: snap.scanAsOf ? snap.scanAsOf.toISOString() : null,
     sourceLabel: sourceLabelFor(snap.source),
+    // Dec 18 MTS shape additions (existing fields kept for compat):
+    // rows = all ranked rows in Webull order; session = the
+    // session this snapshot is for; autoSession = ET auto-pick.
+    rows: all,
+    session: snap.source,
+    autoSession: webullRankType(new Date()),
+    version: DASHBOARD_VERSION,
     totalInRange: snap.totalInRange,
     gainersCount: snap.gainersCount,
     cleanCount: clean.length,
@@ -2093,13 +3247,23 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
 }
 
 async function readDashboard(ctx: Ctx) {
-  return buildDashboardFromSnapshot(await loadSnapshotFromDb(ctx.db));
+  await ensureCachesLoaded(ctx.db).catch(() => undefined);
+  const snap = await loadSnapshotShared(ctx.db);
+  scheduleEnrichment(
+    ctx,
+    snap.rows.map((r) => ({ ticker: r.ticker, name: r.name, tickerId: r.tickerId ?? tickerIdByTicker.get(r.ticker) })),
+  );
+  return buildDashboardFromSnapshot(snap);
 }
 
 const dashboardResponse = z.object({
   asOf: z.string().nullable(),
   scanAsOf: z.string().nullable(),
   sourceLabel: z.string(),
+  rows: z.array(scanRowOut),
+  session: z.string(),
+  autoSession: z.enum(["preMarket", "1d", "afterMarket"]),
+  version: z.string(),
   totalInRange: z.number(),
   gainersCount: z.number(),
   cleanCount: z.number(),
@@ -2154,6 +3318,11 @@ const optionRowOut = z.object({
   newsUrl: z.string().nullable(),
   newsAt: z.string().nullable(),
   newsRating: z.enum(["up", "down", "neutral"]).nullable(),
+  displayCountry: z.string().nullable(),
+  displaySharesOut: z.number().nullable(),
+  displayRvol: z.number().nullable(),
+  displayRvolEstimated: z.boolean(),
+  newsHot: z.boolean(),
   halalSources: z.array(z.enum(["MX", "Musaffa", "Zoya"])),
   list2Verdict: z.enum(["halal", "out", "check"]),
   list2Reason: z.string(),
@@ -2169,7 +3338,24 @@ const optionsResponse = z.object({
 
 
 // ---------- Webull detail quote (replaces ctx.tool.finance_ticker) ----------
-async function fetchWebullDetail(ticker: string): Promise<{
+const detailQuoteCache = new Map<string, { at: number; value: Awaited<ReturnType<typeof fetchWebullDetailUncached>> }>();
+const detailQuoteInFlight = new Map<string, Promise<Awaited<ReturnType<typeof fetchWebullDetailUncached>>>>();
+async function fetchWebullDetail(ticker: string) {
+  const hit = detailQuoteCache.get(ticker);
+  if (hit && Date.now() - hit.at < 5_000) return hit.value;
+  const inFlight = detailQuoteInFlight.get(ticker);
+  if (inFlight) return inFlight;
+  const job = fetchWebullDetailUncached(ticker)
+    .then((value) => {
+      detailQuoteCache.set(ticker, { at: Date.now(), value });
+      return value;
+    })
+    .finally(() => detailQuoteInFlight.delete(ticker));
+  detailQuoteInFlight.set(ticker, job);
+  return job;
+}
+
+async function fetchWebullDetailUncached(ticker: string): Promise<{
   name: string | null;
   price: number | null;
   change: number | null;
@@ -2773,6 +3959,12 @@ async function runSweepPass(
 // At most one background scan runs per isolate — extra taps just
 // report "already running".
 let backgroundScanInFlight = false;
+// Many-visitor guard: a manual Refresh starts at most one
+// background scan per minute per isolate, whoever taps it; the
+// scheduled cron scan is unaffected.
+let lastManualScanStartedAt = 0;
+let sweepInFlight: Promise<z.infer<typeof sweepResponse>> | null = null;
+let lastSweepAt = 0;
 
 async function runManualScanInBackground(ctx: Ctx): Promise<void> {
   const startedAt = Date.now();
@@ -2822,28 +4014,40 @@ async function fetchOptionsDashboard(ctx: Ctx): Promise<z.infer<typeof optionsRe
   ]);
   const overrideMap = new Map(overrideRows.map((o) => [o.ticker, { status: o.status, reason: o.reason }]));
   const storedByTicker = new Map(storedRows.map((r) => [r.ticker, r]));
-  let bizMap = new Map<string, BizInfo>();
-  try {
-    bizMap = await fetchBusinessMap();
-  } catch {
-    bizMap = new Map();
-  }
+  await ensureCachesLoaded(db).catch(() => undefined);
+  businessMapSnapshot(); // Nasdaq refresh behind the call, never blocking
   const toRows = (entries: OptionRankEntry[]): z.infer<typeof optionRowOut>[] =>
     entries.map((e, i) => {
+      knownTickerNames.set(e.symbol, e.name);
+      if (e.tickerId) tickerIdByTicker.set(e.symbol, e.tickerId);
       const stored = storedByTicker.get(e.symbol);
-      const biz = bizMap.get(e.symbol) ?? { sector: stored?.sector ?? "", industry: stored?.industry ?? "" };
+      if (stored && (stored.sector || stored.industry)) {
+        mergeBiz(e.symbol, { sector: stored.sector, industry: stored.industry, source: "snapshot" });
+      }
+      const biz = bizFor(e.symbol);
       const verdict = classifyBusiness(e.symbol, e.name, biz.sector, biz.industry, overrideMap.get(e.symbol));
-      const sources: StoredSourceFields = stored
-        ? {
-            mxStatus: toSourceStatus(stored.mxStatus),
-            mxAt: stored.mxAt,
-            musaffaStatus: toSourceStatus(stored.musaffaStatus),
-            musaffaAt: stored.musaffaAt,
-            zoyaStatus: toSourceStatus(stored.zoyaStatus),
-            zoyaAt: stored.zoyaAt,
-          }
-        : EMPTY_SOURCES;
+      if (stored) {
+        mergeSourceLayer(e.symbol, {
+          mxStatus: toSourceStatus(stored.mxStatus),
+          mxAt: stored.mxAt,
+          musaffaStatus: toSourceStatus(stored.musaffaStatus),
+          musaffaAt: stored.musaffaAt,
+          zoyaStatus: toSourceStatus(stored.zoyaStatus),
+          zoyaAt: stored.zoyaAt,
+        });
+        if (stored.newsTitle && stored.newsUrl && stored.newsAt) {
+          rememberNews(e.symbol, { title: stored.newsTitle, url: stored.newsUrl, at: stored.newsAt });
+        }
+      }
+      const sources = sourceLayerByTicker.get(e.symbol) ?? EMPTY_SOURCES;
       const l2 = list2VerdictFor(sources);
+      const news = newsByTicker.get(e.symbol) ?? null;
+      const newsRating = news ? rateNews(news.title) : null;
+      const metrics = quoteMetricsByTicker.get(e.symbol);
+      // Option volume is not share volume, so the ~ estimate uses
+      // the published rvol10d only; no published value = null.
+      const pub = rvol10dByTicker.get(e.symbol);
+      const displayRvol = pub && Date.now() - pub.at < 10 * 60_000 ? pub.value : null;
       return {
         ticker: e.symbol,
         name: e.name,
@@ -2856,10 +4060,16 @@ async function fetchOptionsDashboard(ctx: Ctx): Promise<z.infer<typeof optionsRe
         pcRatio: e.pcRatio,
         businessStatus: verdict.status,
         businessReason: verdict.reason,
-        newsTitle: stored?.newsTitle ?? null,
-        newsUrl: stored?.newsUrl ?? null,
-        newsAt: stored?.newsAt ? stored.newsAt.toISOString() : null,
-        newsRating: stored?.newsTitle ? rateNews(stored.newsTitle) : null,
+        newsTitle: news?.title ?? null,
+        newsUrl: news?.url ?? null,
+        newsAt: news ? news.at.toISOString() : null,
+        newsRating,
+        displayCountry: biz.country,
+        displaySharesOut: metrics?.sharesOut ?? stored?.sharesOut ?? null,
+        displayRvol,
+        displayRvolEstimated: false,
+        newsHot:
+          newsRating === "up" && news != null && Date.now() - news.at.getTime() < 60 * 60_000,
         halalSources: l2.halalSources,
         list2Verdict: l2.verdict,
         list2Reason: l2.reason,
@@ -2887,13 +4097,52 @@ async function fetchOptionsDashboard(ctx: Ctx): Promise<z.infer<typeof optionsRe
     return { entries, latestUpdateTime: latest };
   };
   const [vol, oi] = await Promise.all([fetchRank("totalVolume"), fetchRank("totalPosition")]);
-  return {
+  const out = {
     asOf: new Date().toISOString(),
     volAsOf: vol.latestUpdateTime != null ? new Date(vol.latestUpdateTime).toISOString() : null,
     oiAsOf: oi.latestUpdateTime != null ? new Date(oi.latestUpdateTime).toISOString() : null,
     vol: toRows(vol.entries),
     oi: toRows(oi.entries),
   };
+  lastOptionsDashboard = out;
+  // Enrich option tickers behind the call (country/float/halal/
+  // news fill in on the next read).
+  const seen = new Set<string>();
+  const enrichRows: EnrichRow[] = [];
+  for (const e of [...vol.entries, ...oi.entries]) {
+    if (seen.has(e.symbol)) continue;
+    seen.add(e.symbol);
+    enrichRows.push({ ticker: e.symbol, name: e.name, tickerId: e.tickerId });
+  }
+  scheduleEnrichment(ctx, enrichRows);
+  return out;
+}
+
+let lastOptionsDashboard: z.infer<typeof optionsResponse> | null = null;
+let lastOptionsAt = 0;
+let optionsFetchInFlight: Promise<z.infer<typeof optionsResponse>> | null = null;
+let optionsRefreshInFlight = false;
+const tickerNewsCache = new Map<
+  string,
+  { at: number; result: { ticker: string; items: { title: string; url: string; at: string; rating: NewsRating }[] } }
+>();
+const tickerNewsInFlight = new Map<string, Promise<{ ticker: string; items: { title: string; url: string; at: string; rating: NewsRating }[] }>>();
+const chartInFlight = new Map<string, Promise<ChartCandle[]>>();
+
+/** Shared options read: one upstream fetch serves all visitors
+ * for 10s (Webull options data is ~15-min delayed anyway). */
+async function getOptionsShared(ctx: Ctx): Promise<z.infer<typeof optionsResponse>> {
+  if (lastOptionsDashboard && Date.now() - lastOptionsAt < 10_000) return lastOptionsDashboard;
+  if (optionsFetchInFlight) return optionsFetchInFlight;
+  optionsFetchInFlight = fetchOptionsDashboard(ctx)
+    .then((out) => {
+      lastOptionsAt = Date.now();
+      return out;
+    })
+    .finally(() => {
+      optionsFetchInFlight = null;
+    });
+  return optionsFetchInFlight;
 }
 
 // ---------- actions ----------
@@ -2912,10 +4161,23 @@ export const Actions: Record<string, ActionDef> = {
   getDashboard: ({
     description:
       "Returns the dashboard instantly from the stored snapshot: Webull's full Top Gainers ranking screened three switchable ways — List 1 by the business-only halal rule with NO price limit (sub-$1 and $20+ names included), List 2 by the user's final rule: the same ranking at every price (no price limit), where a stock is halal when ANY of Muslim Xchange, Musaffa or Zoya calls it halal on its own public ticker page (any one of the three is enough; each row carries all three verdicts, which sources said halal, and the combined verdict — halal / not halal / not checked yet; a stock no source calls halal is in List 2's filtered-out with the per-source reasons, never shown as halal) — and the 5 Pillars list (business-clean names also passing price $2-$20, gain +10% / +2% pre-market, relative volume 5x Webull's own average volume, float under 10M shares, and a headline fresher than 4 hours). List 1 and List 2 each come with their filtered-out names with reasons. Freshness comes from the client's liveTick poll (a fresh Webull fetch every ~1 second while the page is open in a live session), backed by the every-minute scheduled full scan, so this read never waits on Webull; it only runs a scan itself when there is no snapshot yet or the snapshot is over 10 minutes old in an active session (a safety net if the schedule ever stalls).",
-    request: z.object({}),
+    request: z.object({
+      session: z.enum(["preMarket", "1d", "afterMarket"]).optional(),
+    }),
     response: dashboardResponse,
-    async handler(ctx): Promise<z.infer<typeof dashboardResponse>> {
+    async handler(ctx, args): Promise<z.infer<typeof dashboardResponse>> {
       const db = ctx.db;
+      // Manually picked session: serve that Webull ranking live,
+      // without overwriting the stored auto snapshot.
+      if (args.session && args.session !== webullRankType(new Date())) {
+        try {
+          const snap = await fetchLiveTick(ctx, args.session);
+          if (snap) return buildDashboardFromSnapshot(snap);
+        } catch {
+          // Fall through to the stored auto snapshot (its session
+          // field honestly reports the stored session).
+        }
+      }
       const metaRows = await db.select().from(schema.scanMeta).limit(1);
       const meta = metaRows[0];
       const now = new Date();
@@ -2942,12 +4204,16 @@ export const Actions: Record<string, ActionDef> = {
   liveTick: ({
     description:
       "The Webull-like live update: re-fetches Webull's Top Gainers ranking right now (fast path — ranking only, business screen re-run from the cached Nasdaq business map, 5 Pillars enrichment carried over with RVOL recomputed from the fresh volume) and returns the full dashboard built IN MEMORY from that fresh ranking — NO D1 write on a tick (since Dec 4: the old tick rewrote the whole snapshot in D1 every second and burned through D1's free daily row-write limit, freezing the feed; only the scheduled full scan writes now). No price filter — neither List 1 nor List 2 has a price rule. The client polls this every ~1 second while the page is open during a live session (Mon-Fri 4:00 AM-8:00 PM ET); outside that window it just returns the stored dashboard. If Webull doesn't answer, the last good snapshot is returned with its real asOf so the page shows the delay honestly instead of blanking.",
-    request: z.object({}),
+    request: z.object({
+      session: z.enum(["preMarket", "1d", "afterMarket"]).optional(),
+    }),
     response: dashboardResponse,
-    async handler(ctx): Promise<z.infer<typeof dashboardResponse>> {
-      if (inActiveSession(new Date())) {
+    async handler(ctx, args): Promise<z.infer<typeof dashboardResponse>> {
+      // A manually picked session is served live even outside the
+      // auto window; auto ticks keep the active-session gate.
+      if (args.session || inActiveSession(new Date())) {
         try {
-          const snap = await fetchLiveTick(ctx);
+          const snap = await fetchLiveTick(ctx, args.session);
           if (snap) return buildDashboardFromSnapshot(snap);
         } catch {
           // Fall through to the stored snapshot below.
@@ -3006,7 +4272,7 @@ export const Actions: Record<string, ActionDef> = {
         }
         // Claim the background slot synchronously, before any await,
         // so two concurrent taps can't both start a scan.
-        if (backgroundScanInFlight) {
+        if (backgroundScanInFlight || Date.now() - lastManualScanStartedAt < 60_000) {
           return {
             ok: true,
             skipped: false,
@@ -3017,6 +4283,7 @@ export const Actions: Record<string, ActionDef> = {
           };
         }
         backgroundScanInFlight = true;
+        lastManualScanStartedAt = Date.now();
         const beforeAsOf = await readScanAsOf(ctx);
         ctx.waitUntil(runManualScanInBackground(ctx));
         return { ok: true, skipped: false, started: true, totalInRange: 0, stored: 0, asOf: beforeAsOf };
@@ -3039,6 +4306,23 @@ export const Actions: Record<string, ActionDef> = {
     request: z.object({}),
     response: sweepResponse,
     handler: async (ctx): Promise<z.infer<typeof sweepResponse>> => {
+      // Many-visitor guard: one sweep at a time, at most one per
+      // minute; concurrent callers share the in-flight result,
+      // later callers inside the minute get current counts.
+      if (sweepInFlight) return sweepInFlight;
+      if (Date.now() - lastSweepAt < 60_000) {
+        const dash = await readDashboard(ctx);
+        return {
+          ok: true,
+          checkedTickers: 0,
+          gainersChecked: dash.rows.length,
+          list2HalalCount: dash.list2PassCount,
+          list2OutCount: dash.list2OutCount,
+          list2CheckCount: dash.list2CheckCount,
+        };
+      }
+      lastSweepAt = Date.now();
+      sweepInFlight = (async (): Promise<z.infer<typeof sweepResponse>> => {
       try {
         await fetchAndStoreScan(ctx);
       } catch {
@@ -3061,6 +4345,10 @@ export const Actions: Record<string, ActionDef> = {
         list2OutCount: dash.list2OutCount,
         list2CheckCount: dash.list2CheckCount,
       };
+      })().finally(() => {
+        sweepInFlight = null;
+      });
+      return sweepInFlight;
     },
   }),
 
@@ -3225,6 +4513,11 @@ export const Actions: Record<string, ActionDef> = {
       newsUrl: z.string().nullable(),
       newsAt: z.string().nullable(),
       newsRating: z.enum(["up", "down", "neutral"]).nullable(),
+      displayCountry: z.string().nullable(),
+      displaySharesOut: z.number().nullable(),
+      displayRvol: z.number().nullable(),
+      displayRvolEstimated: z.boolean(),
+      newsHot: z.boolean(),
     }),
     async handler(ctx, args) {
       const ticker = args.ticker.toUpperCase();
@@ -3256,8 +4549,8 @@ export const Actions: Record<string, ActionDef> = {
         business = { status: verdict.status, reason: verdict.reason, sector: stored.sector, industry: stored.industry };
       } else {
         try {
-          const map = await fetchBusinessMap();
-          const biz = map.get(ticker) ?? { sector: "", industry: "" };
+          businessMapSnapshot();
+          const biz = bizFor(ticker);
           const ov = overrideRows[0];
           const verdict = classifyBusiness(
             ticker,
@@ -3272,17 +4565,43 @@ export const Actions: Record<string, ActionDef> = {
           if (ov) business = { status: ov.status, reason: ov.reason, sector: "", industry: "" };
         }
       }
-      const storedSources: StoredSourceFields = stored
-        ? {
-            mxStatus: toSourceStatus(stored.mxStatus),
-            mxAt: stored.mxAt,
-            musaffaStatus: toSourceStatus(stored.musaffaStatus),
-            musaffaAt: stored.musaffaAt,
-            zoyaStatus: toSourceStatus(stored.zoyaStatus),
-            zoyaAt: stored.zoyaAt,
-          }
-        : EMPTY_SOURCES;
+      await ensureCachesLoaded(db).catch(() => undefined);
+      if (stored && (stored.sector || stored.industry)) {
+        mergeBiz(ticker, { sector: stored.sector, industry: stored.industry, source: "snapshot" });
+        const layered = bizFor(ticker);
+        if (!business.industry && layered.industry) {
+          const ov = overrideRows[0];
+          const verdict = classifyBusiness(
+            ticker,
+            stored.name,
+            layered.sector,
+            layered.industry,
+            ov ? { status: ov.status, reason: ov.reason } : undefined,
+          );
+          business = { status: verdict.status, reason: verdict.reason, sector: layered.sector, industry: layered.industry };
+        }
+      }
+      if (stored) {
+        mergeSourceLayer(ticker, {
+          mxStatus: toSourceStatus(stored.mxStatus),
+          mxAt: stored.mxAt,
+          musaffaStatus: toSourceStatus(stored.musaffaStatus),
+          musaffaAt: stored.musaffaAt,
+          zoyaStatus: toSourceStatus(stored.zoyaStatus),
+          zoyaAt: stored.zoyaAt,
+        });
+        if (stored.newsTitle && stored.newsUrl && stored.newsAt) {
+          rememberNews(ticker, { title: stored.newsTitle, url: stored.newsUrl, at: stored.newsAt });
+        }
+      }
+      const storedSources: StoredSourceFields = sourceLayerByTicker.get(ticker) ?? EMPTY_SOURCES;
       const l2 = list2VerdictFor(storedSources);
+      const detailNews = newsByTicker.get(ticker) ?? null;
+      const detailMetrics = quoteMetricsByTicker.get(ticker);
+      const detailRvol = displayRvolFor(ticker, stored?.volume ?? 0);
+      scheduleEnrichment(ctx, [
+        { ticker, name: stored?.name ?? ticker, tickerId: tickerIdByTicker.get(ticker) },
+      ]);
       const bizOut = {
         businessStatus: business.status,
         businessReason: business.reason,
@@ -3291,20 +4610,34 @@ export const Actions: Record<string, ActionDef> = {
         inHalalList: halalRows.length > 0,
         hasOverride: overrideRows.length > 0,
         mxStatus: storedSources.mxStatus,
-        mxAt: stored?.mxAt ? stored.mxAt.toISOString() : null,
+        mxAt: storedSources.mxAt ? storedSources.mxAt.toISOString() : null,
         musaffaStatus: storedSources.musaffaStatus,
-        musaffaAt: stored?.musaffaAt ? stored.musaffaAt.toISOString() : null,
+        musaffaAt: storedSources.musaffaAt ? storedSources.musaffaAt.toISOString() : null,
         zoyaStatus: storedSources.zoyaStatus,
-        zoyaAt: stored?.zoyaAt ? stored.zoyaAt.toISOString() : null,
+        zoyaAt: storedSources.zoyaAt ? storedSources.zoyaAt.toISOString() : null,
         halalSources: l2.halalSources,
         list2Verdict: l2.verdict,
-        list2Reason: stored
-          ? l2.reason
-          : "Not in the latest Webull Top Gainers scan — not checked on MX, Musaffa or Zoya yet",
-        newsTitle: stored?.newsTitle ?? null,
-        newsUrl: stored?.newsUrl ?? null,
-        newsAt: stored?.newsAt ? stored.newsAt.toISOString() : null,
-        newsRating: stored?.newsTitle ? rateNews(stored.newsTitle) : null,
+        list2Reason:
+          stored || storedSources.mxAt || storedSources.musaffaAt || storedSources.zoyaAt
+            ? l2.reason
+            : "Not in the latest Webull Top Gainers scan — not checked on MX, Musaffa or Zoya yet",
+        newsTitle: detailNews?.title ?? null,
+        newsUrl: detailNews?.url ?? null,
+        newsAt: detailNews ? detailNews.at.toISOString() : null,
+        newsRating: detailNews ? rateNews(detailNews.title) : null,
+        displayCountry: bizFor(ticker).country,
+        displaySharesOut:
+          detailMetrics?.sharesOut ??
+          stored?.sharesOut ??
+          (stored && stored.marketCap > 0 && stored.price > 0
+            ? Math.round(stored.marketCap / stored.price)
+            : null),
+        displayRvol: detailRvol.value,
+        displayRvolEstimated: detailRvol.estimated,
+        newsHot:
+          detailNews != null &&
+          rateNews(detailNews.title) === "up" &&
+          Date.now() - detailNews.at.getTime() < 60 * 60_000,
       };
 
       // Exchange from the Nasdaq quote API so the Webull link lands on
@@ -3402,10 +4735,88 @@ export const Actions: Record<string, ActionDef> = {
     response: optionsResponse,
     async handler(ctx): Promise<z.infer<typeof optionsResponse>> {
       try {
-        return await fetchOptionsDashboard(ctx);
+        return await getOptionsShared(ctx);
       } catch {
-        return { asOf: null, volAsOf: null, oiAsOf: null, vol: [], oi: [] };
+        return lastOptionsDashboard ?? { asOf: null, volAsOf: null, oiAsOf: null, vol: [], oi: [] };
       }
+    },
+  }),
+
+  getTickerNews: ({
+    description:
+      "Latest headlines for one ticker, last 24 hours only, newest first, max 6 — Google News RSS + Yahoo Finance headline RSS in parallel plus the StockTitan/PRNewswire/Benzinga wire layer, deduped, each headline naming the ticker or company, rated UP/DOWN/NEUTRAL. For the detail sheet's Latest news (anything over 24h is hidden).",
+    request: z.object({ ticker: z.string().trim().min(1).max(6) }),
+    response: z.object({
+      ticker: z.string(),
+      items: z.array(
+        z.object({
+          title: z.string(),
+          url: z.string(),
+          at: z.string(),
+          rating: z.enum(["up", "down", "neutral"]),
+        }),
+      ),
+    }),
+    async handler(ctx, args) {
+      const ticker = args.ticker.toUpperCase();
+      // Shared per-ticker cache (20s) + single-flight: a crowd
+      // opening the same detail sheet shares one upstream fetch.
+      const cached = tickerNewsCache.get(ticker);
+      if (cached && Date.now() - cached.at < 20_000) return cached.result;
+      const inFlight = tickerNewsInFlight.get(ticker);
+      if (inFlight) return inFlight;
+      const job = (async () => {
+      await ensureCachesLoaded(ctx.db).catch(() => undefined);
+      void refreshNewsWire().catch(() => undefined);
+      const items = await fetchTickerNewsItems(ticker);
+      const cutoff = Date.now() - 24 * 60 * 60_000;
+      const fresh = items.filter((i) => i.at.getTime() >= cutoff && i.at.getTime() <= Date.now() + 5 * 60_000);
+      if (fresh[0]) {
+        void persistNews(ctx.db, [ticker]).catch(() => undefined);
+      }
+      const result = {
+        ticker,
+        items: fresh.slice(0, 6).map((i) => ({
+          title: i.title,
+          url: i.url,
+          at: i.at.toISOString(),
+          rating: rateNews(i.title),
+        })),
+      };
+      tickerNewsCache.set(ticker, { at: Date.now(), result });
+      return result;
+      })().finally(() => tickerNewsInFlight.delete(ticker));
+      tickerNewsInFlight.set(ticker, job);
+      return job;
+    },
+  }),
+
+  refreshOptions: ({
+    description:
+      "Non-blocking refresh of the Webull Options Opportunities rankings (Equities Vol + OI): starts the fetch + behind-the-scenes enrichment in the background via waitUntil and returns immediately with the last known asOf; the client re-reads getOptions. Without waitUntil (tests/local) it awaits the refresh.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      started: z.boolean(),
+      asOf: z.string().nullable(),
+    }),
+    async handler(ctx) {
+      if (optionsRefreshInFlight) {
+        return { ok: true, started: false, asOf: lastOptionsDashboard?.asOf ?? null };
+      }
+      optionsRefreshInFlight = true;
+      lastOptionsAt = 0;
+      const job = getOptionsShared(ctx)
+        .catch(() => undefined)
+        .finally(() => {
+          optionsRefreshInFlight = false;
+        });
+      if (ctx.waitUntil) {
+        ctx.waitUntil(job);
+        return { ok: true, started: true, asOf: lastOptionsDashboard?.asOf ?? null };
+      }
+      await job;
+      return { ok: true, started: true, asOf: lastOptionsDashboard?.asOf ?? null };
     },
   }),
 
@@ -3433,13 +4844,21 @@ export const Actions: Record<string, ActionDef> = {
     }),
     async handler(_ctx, args) {
       const ticker = args.ticker.toUpperCase();
-      let candles: ChartCandle[];
-      if (args.timeframe === "1m" || args.timeframe === "5m") {
-        const m1 = await fetchYahooMinuteCandles(ticker);
-        candles = args.timeframe === "5m" ? aggregateCandles(m1, 300) : m1;
-      } else {
-        candles = await fetchWebullChart(ticker, args.timeframe);
+      // Single-flight per ticker+timeframe on top of the chart
+      // caches: concurrent visitors share one history fetch.
+      const key = `${ticker}:${args.timeframe}`;
+      let job = chartInFlight.get(key);
+      if (!job) {
+        job = (async (): Promise<ChartCandle[]> => {
+          if (args.timeframe === "1m" || args.timeframe === "5m") {
+            const m1 = await fetchYahooMinuteCandles(ticker);
+            return args.timeframe === "5m" ? aggregateCandles(m1, 300) : m1;
+          }
+          return fetchWebullChart(ticker, args.timeframe);
+        })().finally(() => chartInFlight.delete(key));
+        chartInFlight.set(key, job);
       }
+      const candles = await job;
       return {
         ticker,
         timeframe: args.timeframe,
