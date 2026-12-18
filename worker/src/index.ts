@@ -10,6 +10,14 @@
 //   POST /api/refreshScan       -> { source: "manual" | "scheduled" }
 //   POST /api/runHalalSweep     -> full MX/Musaffa/Zoya coverage pass
 //   POST /api/getOptions        -> Webull Options Opportunities rankings
+//   POST /api/refreshOptions    -> non-blocking options refresh
+//   POST /api/getTickerNews     -> last-24h headlines for one ticker
+// getDashboard/liveTick accept optional {session} (preMarket|1d|
+// afterMarket); omitted = auto-pick by ET. Many-visitor sharing:
+// server.ts single-flights upstream fetches per session/ticker
+// and serves shared in-memory caches (per isolate) backed by the
+// D1 snapshot + per-ticker cache tables, so visitors do not
+// multiply Webull/Nasdaq/news/halal fetches.
 //   POST /api/setBusinessOverride, /api/importHalalList,
 //        /api/addHalalTicker, /api/removeHalalTicker,
 //        /api/clearHalalList, /api/toggleStar, /api/getTickerDetail
@@ -119,7 +127,17 @@ export default {
       return runAction(env, name, body, (p) => ctx.waitUntil(p));
     }
     if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const res = await env.ASSETS.fetch(request);
+      // Hashed assets cache forever; index.html always revalidates so
+      // a phone never holds a stale shell pointing at dead assets
+      // (blank page). API responses never pass through here.
+      const headers = new Headers(res.headers);
+      if (url.pathname.startsWith("/assets/")) {
+        headers.set("Cache-Control", "public, max-age=31536000, immutable");
+      } else {
+        headers.set("Cache-Control", "no-cache");
+      }
+      return new Response(res.body, { status: res.status, headers });
     }
     return json({ error: "not found" }, 404);
   },
