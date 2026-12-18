@@ -85,6 +85,13 @@
       "when": 1796652570755,
       "tag": "0012_scan_diag",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797600000000,
+      "tag": "0013_mts_ticker_caches",
+      "breakpoints": true
     }
   ]
 }
