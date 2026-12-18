@@ -60,6 +60,42 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
+// Static-assets uploads can lose MIME metadata and arrive as
+// application/octet-stream, which makes iPhone Safari download the
+// page as a "data" file instead of opening it (Dec 18). The Worker
+// runs first (run_worker_first in wrangler.toml) and stamps the
+// correct Content-Type by extension on every asset response.
+const ASSET_CONTENT_TYPES: Record<string, string> = {
+  html: "text/html; charset=utf-8",
+  js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  map: "application/json; charset=utf-8",
+  svg: "image/svg+xml",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  avif: "image/avif",
+  ico: "image/x-icon",
+  txt: "text/plain; charset=utf-8",
+  xml: "application/xml; charset=utf-8",
+  woff: "font/woff",
+  woff2: "font/woff2",
+  ttf: "font/ttf",
+  wasm: "application/wasm",
+  pdf: "application/pdf",
+};
+
+export function assetContentType(pathname: string): string | null {
+  if (pathname === "/" || pathname.endsWith("/")) return ASSET_CONTENT_TYPES.html ?? null;
+  const ext = /\.([A-Za-z0-9]+)$/.exec(pathname)?.[1]?.toLowerCase();
+  if (!ext) return ASSET_CONTENT_TYPES.html ?? null; // SPA fallback serves index.html
+  return ASSET_CONTENT_TYPES[ext] ?? null;
+}
+
 function applyEnv(env: Env): void {
   if (env.HALAL_MAX_PER_SCAN) {
     const n = Number(env.HALAL_MAX_PER_SCAN);
@@ -127,11 +163,19 @@ export default {
       return runAction(env, name, body, (p) => ctx.waitUntil(p));
     }
     if (env.ASSETS) {
-      const res = await env.ASSETS.fetch(request);
+      // /index.html canonicalizes to / in the assets layer (307);
+      // serve the shell directly so it is 200 text/html.
+      const assetRequest =
+        url.pathname === "/index.html"
+          ? new Request(new URL("/", url), request)
+          : request;
+      const res = await env.ASSETS.fetch(assetRequest);
       // Hashed assets cache forever; index.html always revalidates so
       // a phone never holds a stale shell pointing at dead assets
       // (blank page). API responses never pass through here.
       const headers = new Headers(res.headers);
+      const contentType = assetContentType(url.pathname);
+      if (contentType) headers.set("Content-Type", contentType);
       if (url.pathname.startsWith("/assets/")) {
         headers.set("Cache-Control", "public, max-age=31536000, immutable");
       } else {
