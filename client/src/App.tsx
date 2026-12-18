@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDownRight, ArrowUpRight, BadgeCheck, Check, ChevronDown, ChevronRight, CircleHelp,
   ExternalLink, Landmark, Layers, Newspaper, RefreshCw, Search, ShieldCheck, ShieldX, Star,
-  TrendingUp, X,
+  X,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
 import { ChartPanel } from "./ChartPanel";
@@ -1063,7 +1063,7 @@ export function App() {
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
               <h1 className="flex items-center gap-2 text-[26px] font-extrabold leading-tight tracking-tight">
-                <TrendingUp size={24} strokeWidth={2.75} style={{ color: "var(--accent)" }} aria-hidden /> MTS
+                <img src="/logo-96.png" alt="" width={34} height={34} className="rounded-[9px]" aria-hidden /> MTS
               </h1>
               <HeaderClock asOf={data?.asOf ?? null} live={!!data?.live} backedOff={!!data?.liveBackedOff} marketOpen={!!data?.marketOpen} />
             </div>
