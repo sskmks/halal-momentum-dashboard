@@ -1,4 +1,6 @@
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700;800&display=swap');
+/* No external font import: a render-blocking Google Fonts @import
+   can blank the page on a phone when the font host stalls (same fix
+   as MTS in Muse). System font stacks only — instant paint. */
 @import "tailwindcss";
 
 @theme {
@@ -18,8 +20,8 @@
   --text-3xl--line-height: 36px;
   --text-4xl: 36px;
   --text-4xl--line-height: 40px;
-  --font-sans: "IBM Plex Sans", system-ui, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 /* Premium 3D trading-app theme: deep charcoal scene, layered surfaces lit
@@ -453,3 +455,61 @@ body {
 .view-laptop .stat-3d .num {
   font-size: 28px;
 }
+
+/* ---- Dec 18 MTS rows: one line, no headline text, no truncation ---- */
+.fire-emoji { font-size: 19px; line-height: 1; filter: drop-shadow(0 2px 6px rgba(255,110,0,0.55)); }
+.hot-chip { padding: 1px 4px; font-size: 9px; }
+.mts-row { display: flex; align-items: stretch; }
+.mts-row-main {
+  flex: 1; min-width: 0; display: grid; align-items: center; gap: 6px;
+  grid-template-columns: 24px minmax(0, 1fr) 72px 42px 48px;
+  padding: 8px 4px 8px 10px; text-align: left; min-height: 52px;
+}
+.mts-row-option .mts-row-main { grid-template-columns: 24px minmax(0, 1fr) 72px 44px 44px 40px; }
+.mts-head {
+  display: grid; align-items: center; gap: 6px;
+  grid-template-columns: 24px minmax(0, 1fr) 72px 42px 48px;
+  padding: 8px 4px 8px 10px; margin-right: 26px;
+  border-bottom: 1px solid var(--border); background: rgba(26,32,41,0.5);
+  font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.12em; color: var(--dim2);
+}
+.mts-head-option { grid-template-columns: 24px minmax(0, 1fr) 72px 44px 44px 40px; margin-right: 0; }
+.mts-rank { display: flex; justify-content: center; }
+.mts-symbol { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.mts-name { display: none; }
+.mts-num { text-align: right; white-space: nowrap; }
+.mts-pricepct { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
+.mts-pct { display: flex; justify-content: flex-end; }
+.mts-pricepct .pct-pill { min-width: 0; padding: 3px 6px; font-size: 12px; }
+.mts-star { width: 26px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+.mts-opt-extra { display: none; }
+/* Price over % in the 72px column via order trick: price and pct are
+   separate grid cells on laptop; on phone they share via grid areas. */
+@media (max-width: 640px) {
+  .mts-row-main { grid-template-columns: 22px minmax(0, 1fr) 68px 40px 46px; gap: 5px; padding-left: 8px; }
+  .mts-row-option .mts-row-main { grid-template-columns: 22px minmax(0, 1fr) 64px 42px 42px 38px; }
+  .mts-head { grid-template-columns: 22px minmax(0, 1fr) 68px 40px 46px; gap: 5px; padding-left: 8px; }
+  .mts-head-option { grid-template-columns: 22px minmax(0, 1fr) 64px 42px 42px 38px; }
+  .fire-emoji { font-size: 17px; }
+}
+/* Laptop: full-width multi-column rows, company name + option extras */
+.view-laptop .mts-row-main { grid-template-columns: 30px minmax(220px, 1fr) 96px 84px 84px; gap: 12px; padding: 10px 8px 10px 16px; }
+.view-laptop .mts-row-option .mts-row-main { grid-template-columns: 30px minmax(200px, 1fr) 96px 84px 84px 64px 84px 84px; }
+.view-laptop .mts-head { grid-template-columns: 30px minmax(220px, 1fr) 96px 84px 84px; gap: 12px; padding-left: 16px; }
+.view-laptop .mts-head-option { grid-template-columns: 30px minmax(200px, 1fr) 96px 84px 84px 64px 84px 84px; }
+.view-laptop .mts-name { display: inline; overflow: hidden; text-overflow: ellipsis; font-size: 12px; color: var(--dim); }
+.view-laptop .mts-opt-extra { display: block; }
+.view-laptop .mts-star { width: 36px; }
+details > summary { list-style: none; }
+details > summary::-webkit-details-marker { display: none; }
+
+/* Laptop multi-column list */
+.view-laptop .mts-list { display: grid; grid-template-columns: 1fr 1fr; }
+.view-laptop .mts-list .mts-row:nth-child(odd) { border-right: 1px solid var(--border); }
+.view-laptop .mts-head { display: none; }
+.view-laptop .mts-float::before { content: "Float "; font-size: 10px; color: var(--dim2); }
+.view-laptop .mts-rvol::before { content: "RVOL "; font-size: 10px; color: var(--dim2); }
+
+.view-laptop-detail .mts-list { grid-template-columns: 1fr; }
+.view-laptop-detail .mts-list .mts-row:nth-child(odd) { border-right: none; }
+.view-laptop-detail .mts-head { display: grid; }
