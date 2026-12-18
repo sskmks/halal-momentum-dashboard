@@ -1,0 +1,14 @@
+{
+  "name": "MTS — Halal Momentum",
+  "short_name": "MTS",
+  "description": "Built by a trader, made for traders. Live halal momentum, $9.99/month, $0.99 3-day trial.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#060809",
+  "theme_color": "#060809",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}
