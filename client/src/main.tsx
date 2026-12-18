@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { Gate } from "./Paywall";
 import "./theme.css";
 
 // Standard React Query client (replaces the Muse spaceQueryClient).
@@ -26,7 +27,9 @@ createRoot(rootEl).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
       <div className="app-root" data-app-root>
-        <App />
+        <Gate>
+          <App />
+        </Gate>
       </div>
     </QueryClientProvider>
   </StrictMode>,
