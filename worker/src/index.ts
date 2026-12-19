@@ -38,6 +38,7 @@
 
 import { Actions, ctxFor, getDb, setHalalMaxPerScan, setScanEnrichDeadlineMs, type Env } from "./server";
 import { currentUser, handleBilling, isEntitled, paywallEnforced } from "./billing";
+import { answerQuestion, MAX_QUESTION_CHARS } from "./assistant";
 
 const MUTATIONS = new Set([
   "setBusinessOverride",
@@ -150,6 +151,30 @@ export default {
     }
     const billing = await handleBilling(request, env, url);
     if (billing) return billing;
+    // "Ask MTS" helper chat: deliberately BEFORE the paywall gate —
+    // Shahid wants it available to visitors AND subscribers. It only
+    // answers MTS basics from a fixed info sheet (assistant.ts) and
+    // logs every exchange to D1. Not part of the Actions map, so the
+    // paywall/token rules for data actions never apply to it.
+    if (url.pathname === "/api/askMts" && request.method === "POST") {
+      let body: { question?: unknown; history?: unknown } = {};
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        body = {};
+      }
+      const question = typeof body.question === "string" ? body.question.trim() : "";
+      if (!question) return json({ error: "question is required" }, 400);
+      if (question.length > MAX_QUESTION_CHARS) {
+        return json({ error: `question is too long (max ${MAX_QUESTION_CHARS} characters)` }, 400);
+      }
+      const history = Array.isArray(body.history)
+        ? (body.history as { role: string; content: string }[])
+        : [];
+      const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+      const reply = await answerQuestion(env, question, history, ip);
+      return json(reply);
+    }
     const m = /^\/api\/([A-Za-z]+)$/.exec(url.pathname);
     if (m && request.method === "POST") {
       const name = m[1] as keyof typeof Actions;
