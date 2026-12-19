@@ -4,7 +4,7 @@
 // No network, no DOM: these prove the card -> list mapping itself.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { groupRows, isCheckRow, isMainRow } from "../build-test/groups.mjs";
+import { groupRows, isCheckRow, isMainRow, statusLabelKind } from "../build-test/groups.mjs";
 
 const row = (ticker: string, businessStatus: string, list2Verdict: string) => ({ ticker, businessStatus, list2Verdict });
 
@@ -42,6 +42,26 @@ test("groups partition the scan: main + filtered = all, check is inside filtered
     assert.ok(check.every((r) => filtered.includes(r)), `${mode}: every check row is in filtered`);
     assert.ok(main.every((r) => !filtered.includes(r)), `${mode}: main and filtered never overlap`);
   }
+});
+
+test("status label: exactly one label per row, by priority halal > clean > haram > check", () => {
+  const label = (businessStatus: string, list2Verdict: string) => statusLabelKind({ businessStatus, list2Verdict });
+  // Halal wins over everything, including a clean business.
+  assert.equal(label("clean", "halal"), "halal");
+  assert.equal(label("haram", "halal"), "halal");
+  assert.equal(label("unknown", "halal"), "halal");
+  // Business clean next — even when a source verdict is still pending,
+  // and even when a source says "out" (the business screen passed it).
+  assert.equal(label("clean", "check"), "clean");
+  assert.equal(label("clean", "out"), "clean");
+  // Haram from either signal: haram business or a source "out" verdict.
+  assert.equal(label("haram", "check"), "haram");
+  assert.equal(label("haram", "out"), "haram");
+  assert.equal(label("unknown", "out"), "haram");
+  // Nothing verified yet -> check.
+  assert.equal(label("unknown", "check"), "check");
+  // The fixture rows agree too.
+  assert.deepEqual(ROWS.map((r) => statusLabelKind(r)), ["halal", "haram", "check", "clean", "haram"]);
 });
 
 test("row predicates agree with the card counts the UI has always shown", () => {
