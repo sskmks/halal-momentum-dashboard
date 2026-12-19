@@ -56,6 +56,9 @@ import * as schema from "./schema";
 export interface Env {
   DB: D1Database;
   ASSETS?: Fetcher;
+  // Workers AI binding ([ai] in wrangler.toml) — powers the
+  // "Ask MTS" helper (assistant.ts). No external API key.
+  AI?: Ai;
   HALAL_MAX_PER_SCAN?: string;
   SCAN_ENRICH_DEADLINE_MS?: string;
   API_TOKEN?: string;
