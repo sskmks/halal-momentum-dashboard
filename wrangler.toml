@@ -14,6 +14,11 @@ compatibility_flags = ["nodejs_compat"]
 # ---- Database: Cloudflare D1 (free tier: 5 GB storage, 25M rows read/day) ----
 # Create it once with:  wrangler d1 create halal-dashboard
 # Then paste the returned database_id below (and run the migrations).
+# ---- Workers AI: powers the "Ask MTS" helper chat (assistant.ts).
+# No external API key; usage runs on this account's Workers AI quota.
+[ai]
+binding = "AI"
+
 [[d1_databases]]
 binding = "DB"
 database_name = "halal-dashboard"
