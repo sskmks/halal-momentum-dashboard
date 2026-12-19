@@ -456,7 +456,8 @@ body {
   font-size: 28px;
 }
 
-/* ---- Dec 18 MTS rows: one line, no headline text, no truncation ---- */
+/* ---- Dec 18 MTS rows: no headline text, no truncation ----
+   (Dec 19: symbol cell stacks the status label above the ticker.) */
 .fire-emoji { font-size: 19px; line-height: 1; filter: drop-shadow(0 2px 6px rgba(255,110,0,0.55)); }
 .hot-chip { padding: 1px 4px; font-size: 9px; }
 .mts-row { display: flex; align-items: stretch; }
@@ -473,7 +474,11 @@ body {
   font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.12em; color: var(--dim2);
 }
 .mts-rank { display: flex; justify-content: center; }
-.mts-symbol { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; }
+/* Dec 19: symbol cell is stacked — status label on its own line on
+   top, ticker line below — so the label is never squeezed or covered. */
+.mts-symbol { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; min-width: 0; }
+.mts-symbol-label { display: flex; line-height: 1; }
+.mts-symbol-main { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; white-space: nowrap; overflow: hidden; }
 .mts-name { display: none; }
 .mts-num { text-align: right; white-space: nowrap; }
 .mts-pricepct { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
