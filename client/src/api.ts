@@ -16,7 +16,6 @@ import type {
   ChartResponse,
   ChartTimeframe,
   DashboardResponse,
-  OptionsResponse,
   RefreshResponse,
   SessionKind,
   SweepResponse,
@@ -63,15 +62,6 @@ export const api = {
   clearHalalList: (args: Record<string, never> = {}) => call<{ ok: true }>("clearHalalList", args),
   toggleStar: (args: { ticker: string }) => call<{ starred: boolean }>("toggleStar", args),
   getTickerDetail: (args: { ticker: string }) => call<TickerDetail>("getTickerDetail", args),
-  getOptions: (args: Record<string, never> = {}) => call<OptionsResponse>("getOptions", args),
-  // May 404 on an older backend — degrade to "not started".
-  refreshOptions: async (args: Record<string, never> = {}): Promise<{ ok: boolean; started: boolean }> => {
-    try {
-      return await call<{ ok: boolean; started: boolean }>("refreshOptions", args);
-    } catch {
-      return { ok: false, started: false };
-    }
-  },
   getTickerNews: (args: { ticker: string }) => call<TickerNewsResponse>("getTickerNews", args),
   getChart: (args: { ticker: string; timeframe: ChartTimeframe }) => call<ChartResponse>("getChart", args),
 };
