@@ -83,8 +83,11 @@ function AccountButton({ email, isOwner, showBilling = true }: { email: string; 
     await req("/api/auth/logout", {}).catch(() => null);
     window.location.reload();
   };
+  // Stacked ABOVE the floating Ask MTS pill (fixed right-4 bottom-4,
+  // ~36px tall): bottom 68px leaves a clear gap so both controls stay
+  // fully visible and tappable at any width.
   return (
-    <div className="fixed bottom-3 right-3 z-50 text-right">
+    <div className="fixed bottom-[68px] right-4 z-50 text-right">
       {open && (
         <div className="mb-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-left shadow-xl">
           <div className="mb-2 max-w-[220px] truncate text-xs text-[var(--dim)]">{email}</div>
