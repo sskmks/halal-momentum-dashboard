@@ -50,15 +50,6 @@ function fmtEt(iso: string | null | undefined): string {
     timeZone: "America/New_York", weekday: "short", hour: "numeric", minute: "2-digit",
   }).format(new Date(iso)) + " ET";
 }
-const ET_WEEKDAY = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "long" });
-/* Honest closed-market freshness: the stored snapshot's own day, e.g.
-   "Friday's close" — never a counting age while the market is shut. */
-function closeDayLabel(iso: string | null | undefined): string | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
-  return `${ET_WEEKDAY.format(d)}'s close`;
-}
 const ET_CLOCK = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric",
   hour: "numeric", minute: "2-digit", second: "2-digit",
@@ -210,7 +201,6 @@ const HeaderClock = memo(function HeaderClock({ asOf, live, backedOff, marketOpe
   const asOfMs = asOf ? new Date(asOf).getTime() : null;
   const ageSec = asOfMs != null ? Math.max(0, Math.round((nowMs - asOfMs) / 1000)) : null;
   const stale = live && ageSec != null && ageSec > 5;
-  const closeDay = live ? null : closeDayLabel(asOf);
   return (
     <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
       <span className="relative flex h-2.5 w-2.5" aria-hidden>
@@ -228,7 +218,7 @@ const HeaderClock = memo(function HeaderClock({ asOf, live, backedOff, marketOpe
       </span>
       <span className="num text-xs text-[var(--dim)]">
         {!live
-          ? (closeDay ? `· ${closeDay}` : `· Updated ${fmtEt(asOf)}`)
+          ? ""
           : stale
             ? `· Last update ${ageSec ?? "—"}s ago — reconnecting…`
             : ageSec != null
