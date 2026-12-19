@@ -44,7 +44,7 @@ test("groups partition the scan: main + filtered = all, check is inside filtered
   }
 });
 
-test("status label: exactly one label per row, by priority halal > clean > haram > check", () => {
+test("status label: exactly one label per row, by priority halal > clean > haram > unknown", () => {
   const label = (businessStatus: string, list2Verdict: string) => statusLabelKind({ businessStatus, list2Verdict });
   // Halal wins over everything, including a clean business.
   assert.equal(label("clean", "halal"), "halal");
@@ -58,10 +58,10 @@ test("status label: exactly one label per row, by priority halal > clean > haram
   assert.equal(label("haram", "check"), "haram");
   assert.equal(label("haram", "out"), "haram");
   assert.equal(label("unknown", "out"), "haram");
-  // Nothing verified yet -> check.
-  assert.equal(label("unknown", "check"), "check");
+  // Nothing verified yet -> unknown.
+  assert.equal(label("unknown", "check"), "unknown");
   // The fixture rows agree too.
-  assert.deepEqual(ROWS.map((r) => statusLabelKind(r)), ["halal", "haram", "check", "clean", "haram"]);
+  assert.deepEqual(ROWS.map((r) => statusLabelKind(r)), ["halal", "haram", "unknown", "clean", "haram"]);
 });
 
 test("row predicates agree with the card counts the UI has always shown", () => {
