@@ -115,20 +115,22 @@ function BusinessBadge({ row, mode = "list1" }: { row: Row; mode?: BadgeMode }) 
   return <span className={`${base} bg-[var(--warn-bg)] text-[var(--warn)] ring-[var(--warn)]/30`} title={row.businessReason}><CircleHelp size={11} strokeWidth={2.75} aria-hidden /> CHECK BUSINESS</span>;
 }
 
-/* Tiny status pill beside the ticker in every list view — one label
-   per row, priority from statusLabelKind. Same badge-3d pill family as
-   BusinessBadge, one size smaller. */
+/* Tiny status pill beside the ticker in every list view — the ONLY
+   status pill in a list row, priority from statusLabelKind. Same
+   badge-3d pill family as BusinessBadge, one size smaller. It may
+   shrink (min-w-0 + truncated text) so it can never push into the
+   price/% column. */
 function StatusLabel({ row }: { row: Row }) {
-  const base = "badge-3d inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wide ring-1 ring-inset";
+  const base = "badge-3d inline-flex min-w-0 items-center gap-0.5 rounded px-1 py-px text-[8.5px] font-bold tracking-wide ring-1 ring-inset";
   switch (statusLabelKind(row)) {
     case "halal":
-      return <span className={`${base} bg-[var(--halal-bg)] text-[var(--accent)] ring-[var(--accent)]/30`} title={row.list2Reason}><ShieldCheck size={10} strokeWidth={2.75} aria-hidden /> halal</span>;
+      return <span className={`${base} bg-[var(--halal-bg)] text-[var(--accent)] ring-[var(--accent)]/30`} title={row.list2Reason}><ShieldCheck size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span className="truncate">halal</span></span>;
     case "clean":
-      return <span className={`${base} bg-[var(--warn-bg)] text-[var(--warn)] ring-[var(--warn)]/30`} title={row.businessReason}><ShieldCheck size={10} strokeWidth={2.75} aria-hidden /> clean</span>;
+      return <span className={`${base} bg-[var(--warn-bg)] text-[var(--warn)] ring-[var(--warn)]/30`} title={row.businessReason}><ShieldCheck size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span className="truncate">clean</span></span>;
     case "haram":
-      return <span className={`${base} bg-[var(--loss-bg)] text-[var(--loss)] ring-[var(--loss)]/30`} title={row.businessStatus === "haram" ? row.businessReason : row.list2Reason}><ShieldX size={10} strokeWidth={2.75} aria-hidden /> haram</span>;
+      return <span className={`${base} bg-[var(--loss-bg)] text-[var(--loss)] ring-[var(--loss)]/30`} title={row.businessStatus === "haram" ? row.businessReason : row.list2Reason}><ShieldX size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span className="truncate">haram</span></span>;
     case "unknown":
-      return <span className={`${base} bg-[var(--surface2)] text-[var(--dim)] ring-white/10`} title={row.businessReason}><CircleHelp size={10} strokeWidth={2.75} aria-hidden /> unknown</span>;
+      return <span className={`${base} bg-[var(--surface2)] text-[var(--dim)] ring-white/10`} title={row.businessReason}><CircleHelp size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span className="truncate">unknown</span></span>;
   }
 }
 
@@ -151,9 +153,8 @@ function PctPill({ pct }: { pct: number }) {
 }
 
 /* One line, NO headline text ever. Memoized + structural sharing. */
-const StockRow = memo(function StockRow({ row, rank, onOpen, onStar, showBadge, mode }: {
+const StockRow = memo(function StockRow({ row, rank, onOpen, onStar }: {
   row: Row; rank: number; onOpen: (t: string) => void; onStar: (t: string) => void;
-  showBadge?: boolean; mode?: BadgeMode;
 }) {
   const fresh = isFreshNews(row, Date.now());
   return (
@@ -165,7 +166,6 @@ const StockRow = memo(function StockRow({ row, rank, onOpen, onStar, showBadge, 
           {row.displayCountry ? <span className="text-[11px] font-semibold text-[var(--dim)]">{row.displayCountry}</span> : null}
           <StatusLabel row={row} />
           {fresh && <FireBadge newsAt={row.newsAt} />}
-          {showBadge && <BusinessBadge row={row} mode={mode} />}
           <span className="mts-name">{row.name}</span>
         </span>
         <span className="mts-pricepct">
@@ -879,7 +879,7 @@ export function App() {
         </div>
         <div className="mts-list">
         {shownMain.map((r, i) => (
-          <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} showBadge={cardGroup === "filtered"} mode={badgeMode} />
+          <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} />
         ))}
         </div>
         {data && shownMain.length === 0 && (
@@ -905,7 +905,7 @@ export function App() {
           {showFiltered && (
             <div className="card-3d mt-2 overflow-hidden">
               {shownFiltered.map((r, i) => (
-                <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} showBadge mode={badgeMode} />
+                <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} />
               ))}
               {shownFiltered.length === 0 && <p className="px-4 py-5 text-center text-sm text-[var(--dim)]">No match.</p>}
             </div>
