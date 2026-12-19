@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { SocialLinks } from "./SocialLinks";
 
 // Subscription gate. When the paywall is off (Stripe not connected
 // yet) the dashboard renders exactly as before. When on, locked
@@ -195,6 +196,8 @@ function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
         <div className="mt-6 border-t border-[var(--border)] pt-4 text-center text-[11px] leading-relaxed text-[var(--dim2)]">
           Screening tool only — not financial advice, not a fatwa. Trading involves risk; you make your own decisions.
         </div>
+
+        <SocialLinks className="mt-4 justify-center" />
       </form>
     </div>
   );
