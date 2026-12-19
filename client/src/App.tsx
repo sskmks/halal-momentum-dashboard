@@ -803,7 +803,7 @@ export function App() {
   const shownFiltered = filteredList.filter((r) => matches(r.ticker, r.name));
 
   const stats = [
-    { label: "Webull gainers", value: rows.length || data?.gainersCount || 0, sub: "all prices", color: "var(--text)", glow: "rgba(147,161,175,0.5)", icon: <Layers size={13} aria-hidden /> },
+    { label: "Top Gainers", value: rows.length || data?.gainersCount || 0, sub: "all prices", color: "var(--text)", glow: "rgba(147,161,175,0.5)", icon: <Layers size={13} aria-hidden /> },
     { label: isList2 ? "Halal" : "Business clean", value: mainList.length, sub: isList2 ? "MX, Musaffa or Zoya" : "passed the screen", color: isList2 ? "var(--accent)" : "#f7b955", glow: "rgba(0,214,150,0.65)", icon: <ShieldCheck size={13} aria-hidden /> },
     { label: "To check", value: rows.filter((r) => (isList2 ? r.list2Verdict === "check" : r.businessStatus === "unknown")).length, sub: "not verified yet", color: "var(--warn)", glow: "rgba(247,185,85,0.6)", icon: <CircleHelp size={13} aria-hidden /> },
     { label: "Filtered out", value: filteredList.length, sub: isList2 ? "not halal · checking" : "haram · checking", color: "var(--loss)", glow: "rgba(255,99,99,0.55)", icon: <ShieldX size={13} aria-hidden /> },
