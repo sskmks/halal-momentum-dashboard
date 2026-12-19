@@ -186,9 +186,9 @@ export function webullRankType(now: Date): WebullRankType {
 }
 
 function sourceLabelFor(rankType: string): string {
-  if (rankType === "preMarket") return "Webull Top Gainers · Pre-Market";
-  if (rankType === "afterMarket") return "Webull Top Gainers · After-Hours";
-  return "Webull Top Gainers · Today";
+  if (rankType === "preMarket") return "Top Gainers · Pre-Market";
+  if (rankType === "afterMarket") return "Top Gainers · After-Hours";
+  return "Top Gainers · Today";
 }
 
 // ---------- business-only halal screen ----------
@@ -4645,7 +4645,7 @@ export const Actions: Record<string, ActionDef> = {
         list2Reason:
           stored || storedSources.mxAt || storedSources.musaffaAt || storedSources.zoyaAt
             ? l2.reason
-            : "Not in the latest Webull Top Gainers scan — not checked on MX, Musaffa or Zoya yet",
+            : "Not in the latest Top Gainers scan — not checked on MX, Musaffa or Zoya yet",
         newsTitle: detailNews?.title ?? null,
         newsUrl: detailNews?.url ?? null,
         newsAt: detailNews ? detailNews.at.toISOString() : null,
