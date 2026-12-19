@@ -31,7 +31,6 @@ export interface ScanRow {
   newsUrl: string | null;
   newsAt: string | null;
   newsRating: "up" | "down" | "neutral" | null;
-  pillarsPassed: number;
   mxStatus: SourceStatus;
   mxAt: string | null;
   musaffaStatus: SourceStatus;
@@ -47,42 +46,6 @@ export interface ScanRow {
   displayRvol?: number | null;
   displayRvolEstimated?: boolean;
   newsHot?: boolean;
-}
-
-export type OptionRankKind = "vol" | "oi";
-
-export interface OptionRow {
-  ticker: string;
-  name: string;
-  rank: number;
-  price: number;
-  change: number;
-  pctChange: number;
-  volume: number;
-  openInterest: number;
-  pcRatio: number | null;
-  businessStatus: BusinessStatus;
-  businessReason: string;
-  newsTitle: string | null;
-  newsUrl: string | null;
-  newsAt: string | null;
-  newsRating: "up" | "down" | "neutral" | null;
-  halalSources: SourceName[];
-  list2Verdict: List2Verdict;
-  list2Reason: string;
-  displayCountry?: string | null;
-  displaySharesOut?: number | null;
-  displayRvol?: number | null;
-  displayRvolEstimated?: boolean;
-  newsHot?: boolean;
-}
-
-export interface OptionsResponse {
-  asOf: string | null;
-  volAsOf: string | null;
-  oiAsOf: string | null;
-  vol: OptionRow[];
-  oi: OptionRow[];
 }
 
 export interface BusinessOverride {
@@ -105,8 +68,6 @@ export interface DashboardResponse {
   unknownCount: number;
   cleanMovers: ScanRow[];
   gainThreshold: number;
-  pillarCount: number;
-  pillarMovers: ScanRow[];
   marketGainers: ScanRow[];
   haramFiltered: ScanRow[];
   list2PassCount: number;
@@ -115,8 +76,6 @@ export interface DashboardResponse {
   list2FilteredCount: number;
   list2Gainers: ScanRow[];
   list2Filtered: ScanRow[];
-  list2PillarCount: number;
-  list2PillarMovers: ScanRow[];
   overrides: BusinessOverride[];
   halalCount: number;
   halalTickers: string[];
