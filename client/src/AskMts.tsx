@@ -14,7 +14,7 @@ type Msg = { role: "user" | "assistant"; content: string };
 const GREETING: Msg = {
   role: "assistant",
   content:
-    "Assalamu alaikum, and welcome to MTS. Ask me a basic question about how MTS works, the lists, the free trial, or your subscription.",
+    "Assalamu alaikum, and welcome to MTS. How can I help you today?",
 };
 
 const SUGGESTIONS = ["How does the halal list work?", "How much does MTS cost?", "How do I cancel?"];
@@ -195,7 +195,7 @@ export function AskMts() {
             <input
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              placeholder="Ask a basic question…"
+              placeholder="Type your question…"
               maxLength={500}
               style={{
                 flex: 1,
