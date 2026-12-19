@@ -1,13 +1,13 @@
 import { Component, memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowDownRight, ArrowUpRight, BadgeCheck, Check, ChevronDown, ChevronRight, CircleHelp,
-  ExternalLink, Landmark, Layers, Newspaper, RefreshCw, Search, ShieldCheck, ShieldX, Star,
+  ArrowDownRight, ArrowUpRight, BadgeCheck, ChevronDown, ChevronRight, CircleHelp,
+  ExternalLink, Layers, Newspaper, RefreshCw, Search, ShieldCheck, ShieldX, Star,
   X,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
 import { ChartPanel } from "./ChartPanel";
-import type { OptionRankKind, OptionRow, ScanRow, SessionKind, SheetTick } from "./types";
+import type { ScanRow, SessionKind, SheetTick } from "./types";
 
 type Dash = ApiResponse<typeof api, "getDashboard">;
 type Row = ScanRow;
@@ -133,9 +133,9 @@ function PctPill({ pct }: { pct: number }) {
 }
 
 /* One line, NO headline text ever. Memoized + structural sharing. */
-const StockRow = memo(function StockRow({ row, rank, onOpen, onStar, showBadge, mode, pillars }: {
+const StockRow = memo(function StockRow({ row, rank, onOpen, onStar, showBadge, mode }: {
   row: Row; rank: number; onOpen: (t: string) => void; onStar: (t: string) => void;
-  showBadge?: boolean; mode?: BadgeMode; pillars?: boolean;
+  showBadge?: boolean; mode?: BadgeMode;
 }) {
   const fresh = isFreshNews(row, Date.now());
   return (
@@ -146,7 +146,6 @@ const StockRow = memo(function StockRow({ row, rank, onOpen, onStar, showBadge, 
           <span className="num text-[15px] font-bold tracking-tight">{row.ticker}</span>
           {row.displayCountry ? <span className="text-[11px] font-semibold text-[var(--dim)]">{row.displayCountry}</span> : null}
           {fresh && <FireBadge newsAt={row.newsAt} />}
-          {pillars && <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-bold text-[var(--accent)]" title="Passes all 5 pillars"><Check size={11} strokeWidth={3} aria-hidden /> 5/5</span>}
           {showBadge && <BusinessBadge row={row} mode={mode} />}
           <span className="mts-name">{row.name}</span>
         </span>
@@ -161,44 +160,6 @@ const StockRow = memo(function StockRow({ row, rank, onOpen, onStar, showBadge, 
         onClick={() => onStar(row.ticker)} className="mts-star"
         style={{ color: row.starred ? "var(--warn)" : "var(--dim2)" }}>
         <Star size={17} fill={row.starred ? "var(--warn)" : "transparent"} strokeWidth={2} aria-hidden />
-      </button>
-    </div>
-  );
-});
-
-const OptionListRow = memo(function OptionListRow({ row, rank, onOpen, liveRow }: {
-  row: OptionRow; rank: number; onOpen: (t: string) => void; liveRow?: Row;
-}) {
-  const price = liveRow?.price ?? row.price;
-  const pct = liveRow?.pctChange ?? row.pctChange;
-  const country = row.displayCountry ?? liveRow?.displayCountry ?? null;
-  const floatRow: FloatLike = { displaySharesOut: row.displaySharesOut ?? liveRow?.displaySharesOut, sharesOut: liveRow?.sharesOut };
-  const rvolRow: RvolLike = {
-    displayRvol: row.displayRvol ?? liveRow?.displayRvol,
-    displayRvolEstimated: row.displayRvolEstimated ?? liveRow?.displayRvolEstimated,
-    rvol: liveRow?.rvol,
-  };
-  const newsAt = row.newsAt ?? liveRow?.newsAt ?? null;
-  const fresh = isFreshNews({ newsAt, newsRating: row.newsRating ?? liveRow?.newsRating ?? null, newsHot: row.newsHot ?? liveRow?.newsHot }, Date.now());
-  return (
-    <div className="row-3d mts-row mts-row-option border-b border-[var(--border)] last:border-b-0 hover:bg-[var(--surface2)]/60">
-      <button type="button" aria-label={`Open ${row.ticker} details`} onClick={() => onOpen(row.ticker)} className="mts-row-main">
-        <span className="mts-rank"><RankMark rank={rank} /></span>
-        <span className="mts-symbol">
-          <span className="num text-[15px] font-bold tracking-tight">{row.ticker}</span>
-          {country ? <span className="text-[11px] font-semibold text-[var(--dim)]">{country}</span> : null}
-          {fresh && <FireBadge newsAt={newsAt} />}
-          <span className="mts-name">{row.name}</span>
-        </span>
-        <span className="mts-pricepct">
-          <span className="num text-[14px] font-bold leading-tight">{fmtPrice(price)}</span>
-          <PctPill pct={pct} />
-        </span>
-        <span className="num mts-num text-[13px] text-[var(--dim)]" title="Option volume">{fmtVol(row.volume)}</span>
-        <span className="num mts-num text-[13px] text-[var(--dim)]" title="Open interest">{fmtVol(row.openInterest)}</span>
-        <span className="num mts-num text-[13px] text-[var(--dim)]" title="OI put/call">{row.pcRatio != null ? row.pcRatio.toFixed(2) : "—"}</span>
-        <span className="num mts-num mts-opt-extra text-[13px] text-[var(--dim)]" title="Float">{fmtFloat(floatRow)}</span>
-        <span className="num mts-num mts-opt-extra text-[13px] text-[var(--dim)]" title="RVOL">{fmtRvol(rvolRow)}</span>
       </button>
     </div>
   );
@@ -346,10 +307,9 @@ function LivePrice({ tickRef, fallbackPrice, fallbackPct }: {
   );
 }
 
-const DetailSheet = memo(function DetailSheet({ ticker, row, gainThreshold, onClose, onSetBusiness, onStar, mode, tickRef, sidePanel }: {
+const DetailSheet = memo(function DetailSheet({ ticker, row, onClose, onSetBusiness, onStar, mode, tickRef, sidePanel }: {
   ticker: string;
   row: Row | undefined;
-  gainThreshold: number;
   onClose: () => void;
   onSetBusiness: (t: string, s: "clean" | "haram" | "auto") => void;
   onStar: (t: string) => void;
@@ -396,7 +356,7 @@ const DetailSheet = memo(function DetailSheet({ ticker, row, gainThreshold, onCl
     sector: d.sector, industry: d.industry, businessStatus: d.businessStatus,
     businessReason: d.businessReason, inHalalList: d.inHalalList, starred: false,
     avgVol: null, rvol: null, sharesOut: null, newsTitle: d.newsTitle, newsUrl: d.newsUrl,
-    newsAt: d.newsAt, newsRating: d.newsRating, pillarsPassed: 0, mxStatus: d.mxStatus,
+    newsAt: d.newsAt, newsRating: d.newsRating, mxStatus: d.mxStatus,
     mxAt: d.mxAt, musaffaStatus: d.musaffaStatus, musaffaAt: d.musaffaAt,
     zoyaStatus: d.zoyaStatus, zoyaAt: d.zoyaAt, halalSources: d.halalSources,
     list2Verdict: d.list2Verdict, list2Reason: d.list2Reason,
@@ -544,37 +504,6 @@ const DetailSheet = memo(function DetailSheet({ ticker, row, gainThreshold, onCl
         )}
       </div>
 
-      {row && (
-        <details className="mt-5">
-          <summary className="flex cursor-pointer items-center gap-1.5 text-[13px] font-bold">
-            <Landmark size={15} style={{ color: "var(--accent)" }} aria-hidden /> The 5 Pillars — {row.pillarsPassed}/5 ▸
-          </summary>
-          <ul className="mt-2.5 space-y-1.5">
-            {[
-              { label: "Price $2–$20", pass: row.price >= 2 && row.price <= 20, value: fmtPrice(row.price) },
-              { label: gainThreshold === 2 ? "Gain 2%+ pre-market" : "Gain 10%+", pass: row.pctChange >= gainThreshold, value: fmtPct(row.pctChange) },
-              { label: "RVOL 5x+", pass: (dispRvol(rvolRow) ?? 0) >= 5, value: fmtRvol(rvolRow) },
-              { label: "Float under 10M", pass: dispFloat(floatRow) != null && (dispFloat(floatRow) as number) < 10_000_000, value: fmtFloat(floatRow) },
-              {
-                label: "Fresh headline <4h",
-                pass: row.newsAt != null && Date.now() - new Date(row.newsAt).getTime() <= 4 * 60 * 60_000,
-                value: row.newsAt ? `${ageText(row.newsAt, Date.now())} ago` : "—",
-              },
-            ].map((p) => (
-              <li key={p.label} className="flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-[13px]"
-                style={{ background: p.pass ? "var(--halal-bg)" : "var(--surface2)" }}>
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full"
-                  style={{ background: p.pass ? "var(--accent)" : "var(--surface3)", color: p.pass ? "#03130c" : "var(--dim2)" }}>
-                  {p.pass ? <Check size={12} strokeWidth={3.5} aria-hidden /> : <X size={12} strokeWidth={3} aria-hidden />}
-                </span>
-                <span className="font-bold">{p.label}</span>
-                <span className="num ml-auto text-[var(--dim)]">{p.value}</span>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
-
       <CrossCheck ticker={ticker} />
 
       <div className="mt-6 flex flex-col gap-2">
@@ -678,21 +607,6 @@ function useStored<T extends string>(key: string, fallback: T, allowed: readonly
 }
 
 
-function optionAsRow(o: OptionRow): Row {
-  return {
-    ticker: o.ticker, name: o.name, price: o.price, change: o.change, pctChange: o.pctChange,
-    volume: 0, marketCap: 0, nasdaqUrl: "", sector: "", industry: "",
-    businessStatus: o.businessStatus, businessReason: o.businessReason, inHalalList: false,
-    starred: false, avgVol: null, rvol: null, sharesOut: null, newsTitle: o.newsTitle,
-    newsUrl: o.newsUrl, newsAt: o.newsAt, newsRating: o.newsRating, pillarsPassed: 0,
-    mxStatus: "unknown", mxAt: null, musaffaStatus: "unknown", musaffaAt: null,
-    zoyaStatus: "unknown", zoyaAt: null, halalSources: o.halalSources,
-    list2Verdict: o.list2Verdict, list2Reason: o.list2Reason,
-    displayCountry: o.displayCountry, displaySharesOut: o.displaySharesOut,
-    displayRvol: o.displayRvol, displayRvolEstimated: o.displayRvolEstimated, newsHot: o.newsHot,
-  };
-}
-
 const SESSIONS: { key: SessionKind; label: string }[] = [
   { key: "preMarket", label: "Pre-market" },
   { key: "1d", label: "Today" },
@@ -706,11 +620,7 @@ export function App() {
   const [selected, setSelected] = useState<{ ticker: string; row: Row | undefined } | null>(null);
   const [showFiltered, setShowFiltered] = useState(false);
   const [filter, setFilter] = useState("");
-  const [listMode, setListMode] = useStored("halal-list-mode", "list1", ["list1", "list2", "option"] as const);
-  const [optionRank, setOptionRank] = useStored<OptionRankKind>("halal-option-rank", "vol", ["vol", "oi"] as const);
-  const [optionList, setOptionList] = useStored("halal-option-list", "clean", ["clean", "halal"] as const);
-  const [list1View, setList1View] = useStored("halal-list1-view", "main", ["main", "pillars"] as const);
-  const [list2View, setList2View] = useStored("halal-list2-view", "main", ["main", "pillars"] as const);
+  const [listMode, setListMode] = useStored("halal-list-mode", "list1", ["list1", "list2"] as const);
   const [viewMode, setViewMode] = useState<"phone" | "laptop">(() => {
     try {
       const saved = window.localStorage.getItem("halal-view-mode");
@@ -725,9 +635,7 @@ export function App() {
 
   const isLaptop = viewMode === "laptop";
   const isList2 = listMode === "list2";
-  const isOption = listMode === "option";
-  const inPillars = !isOption && (isList2 ? list2View : list1View) === "pillars";
-  const badgeMode: BadgeMode = isList2 || (isOption && optionList === "halal") ? "list2" : "list1";
+  const badgeMode: BadgeMode = isList2 ? "list2" : "list1";
   const effectiveSession: SessionKind | undefined = manualSession ?? snapshot?.session ?? snapshot?.autoSession;
 
   const snapshotRef = useRef<Dash | null>(snapshot);
@@ -821,28 +729,12 @@ export function App() {
       .catch(() => { /* tick loop keeps trying */ });
   }, []);
 
-  const optionsQuery = useQuery({
-    queryKey: ["options"],
-    queryFn: () => api.getOptions({}),
-    enabled: isOption,
-    refetchInterval: 60_000,
-  });
-  const optionsRef = useRef(optionsQuery.data);
-  optionsRef.current = optionsQuery.data;
-
   const [scanning, setScanning] = useState(false);
   const [scanBaseline, setScanBaseline] = useState<string | null>(null);
   const refresh = useMutation({
-    mutationFn: async () => {
-      const [scan] = await Promise.all([
-        api.refreshScan({ source: "manual" }),
-        isOption ? api.refreshOptions({}) : Promise.resolve(null),
-      ]);
-      return scan;
-    },
+    mutationFn: async () => api.refreshScan({ source: "manual" }),
     onSuccess: (data) => {
       if (data.started) { setScanBaseline(data.asOf); setScanning(true); }
-      if (isOption) void queryClient.invalidateQueries({ queryKey: ["options"] });
       api.getDashboard({ session: manualRef.current ?? undefined })
         .then((fresh) => paintRef.current(fresh, true)).catch(() => {});
     },
@@ -886,11 +778,7 @@ export function App() {
 
   const onOpen = useCallback((ticker: string) => {
     const snap = snapshotRef.current;
-    let row = snap ? allRowsOf(snap).find((r) => r.ticker === ticker) : undefined;
-    if (!row && optionsRef.current) {
-      const o = [...optionsRef.current.vol, ...optionsRef.current.oi].find((r) => r.ticker === ticker);
-      if (o) row = optionAsRow(o);
-    }
+    const row = snap ? allRowsOf(snap).find((r) => r.ticker === ticker) : undefined;
     if (row) sheetTickRef.current = { price: row.price, volume: row.volume, at: Date.now() };
     setSelected({ ticker, row });
   }, []);
@@ -898,41 +786,28 @@ export function App() {
 
   const data = snapshot;
   const rows = useMemo(() => (data ? allRowsOf(data) : []), [data]);
-  const liveByTicker = useMemo(() => new Map(rows.map((r) => [r.ticker, r])), [rows]);
 
+  // List membership (Dec 19): List 1 = every business-clean mover,
+  // List 2 = every mover halal in any one source. No other filter —
+  // the 5 Pillars gate was removed completely.
   const { mainList, filteredList } = useMemo(() => {
     const passes = (r: Row) => (isList2 ? r.list2Verdict === "halal" : r.businessStatus === "clean");
-    const main = inPillars ? rows.filter((r) => passes(r) && r.pillarsPassed === 5) : rows.filter(passes);
+    const main = rows.filter(passes);
     const filtered = rows.filter((r) => !passes(r));
     return { mainList: main, filteredList: filtered };
-  }, [rows, isList2, inPillars]);
-
-  const optionRankRows = optionsQuery.data ? (optionRank === "vol" ? optionsQuery.data.vol : optionsQuery.data.oi) : [];
-  const optionMain = optionRankRows.filter((r) => (optionList === "clean" ? r.businessStatus === "clean" : r.list2Verdict === "halal"));
-  const optionFiltered = optionRankRows.filter((r) => (optionList === "clean" ? r.businessStatus !== "clean" : r.list2Verdict !== "halal"));
+  }, [rows, isList2]);
 
   const q = filter.trim().toUpperCase();
   const matches = (ticker: string, name: string) => !q || ticker.includes(q) || name.toUpperCase().includes(q);
   const shownMain = mainList.filter((r) => matches(r.ticker, r.name));
-  const shownOptions = optionMain.filter((r) => matches(r.ticker, r.name));
-  const shownFiltered = (isOption ? optionFiltered.map((o) => liveByTicker.get(o.ticker) ?? optionAsRow(o)) : filteredList)
-    .filter((r) => matches(r.ticker, r.name));
+  const shownFiltered = filteredList.filter((r) => matches(r.ticker, r.name));
 
-  const stats = isOption
-    ? [
-        { label: "Ranked", value: optionRankRows.length, sub: optionRank === "vol" ? "by option volume" : "by open interest", color: "var(--text)", glow: "rgba(147,161,175,0.5)", icon: <Layers size={13} aria-hidden /> },
-        { label: optionList === "halal" ? "Halal" : "Business clean", value: optionMain.length, sub: optionList === "halal" ? "MX, Musaffa or Zoya" : "passed the screen", color: optionList === "halal" ? "var(--accent)" : "#f7b955", glow: "rgba(0,214,150,0.65)", icon: <ShieldCheck size={13} aria-hidden /> },
-        { label: "To check", value: optionRankRows.filter((r) => (optionList === "halal" ? r.list2Verdict === "check" : r.businessStatus === "unknown")).length, sub: "not verified yet", color: "var(--warn)", glow: "rgba(247,185,85,0.6)", icon: <CircleHelp size={13} aria-hidden /> },
-        { label: "Filtered out", value: optionFiltered.length, sub: optionList === "halal" ? "not halal · checking" : "haram · checking", color: "var(--loss)", glow: "rgba(255,99,99,0.55)", icon: <ShieldX size={13} aria-hidden /> },
-      ]
-    : [
-        { label: "Webull gainers", value: rows.length || data?.gainersCount || 0, sub: "all prices", color: "var(--text)", glow: "rgba(147,161,175,0.5)", icon: <Layers size={13} aria-hidden /> },
-        inPillars
-          ? { label: "Pass all 5 pillars", value: mainList.length, sub: isList2 ? "halal + 5/5" : "clean + 5/5", color: "var(--accent)", glow: "rgba(0,214,150,0.65)", icon: <Landmark size={13} aria-hidden /> }
-          : { label: isList2 ? "Halal" : "Business clean", value: mainList.length, sub: isList2 ? "MX, Musaffa or Zoya" : "passed the screen", color: isList2 ? "var(--accent)" : "#f7b955", glow: "rgba(0,214,150,0.65)", icon: <ShieldCheck size={13} aria-hidden /> },
-        { label: "To check", value: rows.filter((r) => (isList2 ? r.list2Verdict === "check" : r.businessStatus === "unknown")).length, sub: "not verified yet", color: "var(--warn)", glow: "rgba(247,185,85,0.6)", icon: <CircleHelp size={13} aria-hidden /> },
-        { label: "Filtered out", value: filteredList.length, sub: isList2 ? "not halal · checking" : "haram · checking", color: "var(--loss)", glow: "rgba(255,99,99,0.55)", icon: <ShieldX size={13} aria-hidden /> },
-      ];
+  const stats = [
+    { label: "Webull gainers", value: rows.length || data?.gainersCount || 0, sub: "all prices", color: "var(--text)", glow: "rgba(147,161,175,0.5)", icon: <Layers size={13} aria-hidden /> },
+    { label: isList2 ? "Halal" : "Business clean", value: mainList.length, sub: isList2 ? "MX, Musaffa or Zoya" : "passed the screen", color: isList2 ? "var(--accent)" : "#f7b955", glow: "rgba(0,214,150,0.65)", icon: <ShieldCheck size={13} aria-hidden /> },
+    { label: "To check", value: rows.filter((r) => (isList2 ? r.list2Verdict === "check" : r.businessStatus === "unknown")).length, sub: "not verified yet", color: "var(--warn)", glow: "rgba(247,185,85,0.6)", icon: <CircleHelp size={13} aria-hidden /> },
+    { label: "Filtered out", value: filteredList.length, sub: isList2 ? "not halal · checking" : "haram · checking", color: "var(--loss)", glow: "rgba(255,99,99,0.55)", icon: <ShieldX size={13} aria-hidden /> },
+  ];
 
   const detailNode = selected ? (
     <ErrorBoundary fallback={
@@ -945,7 +820,6 @@ export function App() {
         key={selected.ticker}
         ticker={selected.ticker}
         row={selected.row}
-        gainThreshold={data?.gainThreshold ?? 10}
         onClose={onClose}
         onSetBusiness={onSetBusiness}
         onStar={onStar}
@@ -957,18 +831,13 @@ export function App() {
   ) : null;
 
   const listSection = (
-    <section aria-label={isOption ? "Options opportunities" : inPillars ? "Five pillars movers" : "Webull top gainers"} className="mt-4 min-w-0">
+    <section aria-label="Webull top gainers" className="mt-4 min-w-0">
       <div className="flex items-end justify-between gap-3">
         <h2 className="flex items-center gap-2 text-lg font-extrabold tracking-tight">
-          {inPillars && <Landmark size={18} strokeWidth={2.5} style={{ color: "var(--accent)" }} aria-hidden />}
-          {isOption
-            ? `Options — Equities (${optionRank === "vol" ? "Vol" : "OI"}) · ${optionList === "halal" ? "halal" : "clean business"}`
-            : inPillars
-              ? `The 5 Pillars — ${isList2 ? "halal" : "clean business"}`
-              : `Top Gainers — ${isList2 ? "halal" : "clean business"}`}
+          {`Top Gainers — ${isList2 ? "halal" : "clean business"}`}
         </h2>
         <span className="num shrink-0 rounded-full bg-[var(--surface2)] px-3 py-1 text-xs font-bold text-[var(--dim)]">
-          {isOption ? shownOptions.length : shownMain.length} shown
+          {shownMain.length} shown
         </span>
       </div>
       <div className="relative mt-2.5">
@@ -977,57 +846,36 @@ export function App() {
           placeholder="Search ticker or company…" className="input-well w-full rounded-2xl py-2.5 pl-10 pr-4 text-sm placeholder:text-[var(--dim2)]" />
       </div>
       <div className="card-3d mt-2.5 overflow-hidden">
-        <div className={`num mts-head ${isOption ? "mts-head-option" : ""}`} aria-hidden>
+        <div className="num mts-head" aria-hidden>
           <span className="mts-rank">#</span>
           <span>Symbol</span>
           <span className="mts-num">Price · %</span>
-          {isOption ? (
-            <>
-              <span className="mts-num">Opt Vol</span>
-              <span className="mts-num">OI</span>
-              <span className="mts-num">P/C</span>
-              <span className="mts-num mts-opt-extra">Float</span>
-              <span className="mts-num mts-opt-extra">RVOL</span>
-            </>
-          ) : (
-            <>
-              <span className="mts-num">Float</span>
-              <span className="mts-num">RVOL</span>
-              <span className="mts-star" />
-            </>
-          )}
+          <span className="mts-num">Float</span>
+          <span className="mts-num">RVOL</span>
+          <span className="mts-star" />
         </div>
         <div className="mts-list">
-        {isOption
-          ? shownOptions.map((r, i) => (
-              <OptionListRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} liveRow={liveByTicker.get(r.ticker)} />
-            ))
-          : shownMain.map((r, i) => (
-              <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} mode={badgeMode} pillars={inPillars} />
-            ))}
+        {shownMain.map((r, i) => (
+          <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} mode={badgeMode} />
+        ))}
         </div>
-        {isOption && optionsQuery.isPending && <p className="px-4 py-6 text-center text-sm text-[var(--dim)]">Loading options…</p>}
-        {isOption && optionsQuery.isError && <p className="px-4 py-6 text-center text-sm" style={{ color: "var(--loss)" }}>Couldn't load options. Tap Refresh.</p>}
-        {isOption && optionsQuery.data && shownOptions.length === 0 && (
-          <p className="px-4 py-6 text-center text-sm text-[var(--dim)]">{filter ? "No options match that search." : "None in this list yet — see Filtered Out."}</p>
-        )}
-        {!isOption && data && shownMain.length === 0 && (
+        {data && shownMain.length === 0 && (
           <p className="px-4 py-6 text-center text-sm text-[var(--dim)]">
-            {filter ? "No gainers match that search." : inPillars ? "No stock passes all 5 pillars right now" : "None in this list yet — see Filtered Out."}
+            {filter ? "No gainers match that search." : "None in this list yet — see Filtered Out."}
           </p>
         )}
         {!data && !loadError && <p className="px-4 py-6 text-center text-sm text-[var(--dim)]">Loading…</p>}
         {!data && loadError && <p className="px-4 py-6 text-center text-sm" style={{ color: "var(--loss)" }}>Couldn't load. Tap Refresh.</p>}
       </div>
 
-      {((isOption && optionFiltered.length > 0) || (!isOption && data && !inPillars && filteredList.length > 0)) && (
+      {(data && filteredList.length > 0) && (
         <section aria-label="Filtered out" className="mt-5">
           <button type="button" aria-expanded={showFiltered} onClick={() => setShowFiltered((v) => !v)}
             className="flex w-full items-center justify-between rounded-2xl border px-3.5 py-3 text-[15px] font-bold shadow-lg"
             style={{ borderColor: "rgba(255,92,92,0.4)", background: "linear-gradient(180deg, rgba(255,92,92,0.18), rgba(255,92,92,0.09))", color: "var(--loss)" }}>
             <span className="inline-flex items-center gap-1.5">
               <ShieldX size={16} strokeWidth={2.5} aria-hidden />
-              Filtered Out ({isOption ? optionFiltered.length : filteredList.length})
+              Filtered Out ({filteredList.length})
             </span>
             {showFiltered ? <ChevronDown size={18} aria-hidden /> : <ChevronRight size={18} aria-hidden />}
           </button>
@@ -1047,8 +895,7 @@ export function App() {
         <div className="mt-2 space-y-1.5 rounded-2xl bg-[var(--surface)] p-4 text-[13px] leading-relaxed ring-1 ring-inset ring-white/5">
           <p><strong className="text-[#f7b955]">clean business</strong> — Webull Top Gainers at any price, business-only screen: no pork, alcohol, gambling, riba finance, tobacco, cannabis, adult or weapons. Unverified shows CHECK BUSINESS in Filtered Out, never guessed clean.</p>
           <p><strong className="text-[var(--accent)]">halal</strong> — halal in any one of MX, Musaffa or Zoya.</p>
-          <p><strong>5 Pillars</strong> — price $2–$20, gain {data?.gainThreshold === 2 ? "2%+ pre-market" : "10%+"}, RVOL 5x+, float under 10M, fresh headline within 4h — plus that list's halal rule. Only 5/5 show.</p>
-          <p>🔥 + age = fresh news. No fire = no fresh news. RVOL with ~ is estimated. Options data is 15-min delayed.</p>
+          <p>🔥 + age = fresh news. No fire = no fresh news. RVOL with ~ is estimated.</p>
         </div>
       </details>
     </section>
@@ -1116,11 +963,10 @@ export function App() {
         </div>
 
         {/* Main switch */}
-        <div className="card-3d mt-2.5 grid grid-cols-3 gap-2 p-2" role="group" aria-label="Choose which list to view">
+        <div className="card-3d mt-2.5 grid grid-cols-2 gap-2 p-2" role="group" aria-label="Choose which list to view">
           {([
             { key: "list1", icon: <ShieldCheck size={15} strokeWidth={2.5} aria-hidden />, title: "clean business", sub: "Business only · all prices", color: "#f7b955", bg: "linear-gradient(180deg, rgba(247,185,85,0.22), rgba(247,185,85,0.10))", ring: "rgba(247,185,85,0.55)" },
             { key: "list2", icon: <BadgeCheck size={15} strokeWidth={2.5} aria-hidden />, title: "halal", sub: "MX • Musaffa • Zoya Verified", color: "var(--accent)", bg: "linear-gradient(180deg, rgba(18,214,154,0.22), rgba(0,192,135,0.10))", ring: "rgba(0,214,150,0.55)" },
-            { key: "option", icon: <Layers size={15} strokeWidth={2.5} aria-hidden />, title: "option", sub: "Options Opportunities", color: "#aab8c5", bg: "linear-gradient(180deg, rgba(148,163,184,0.22), rgba(148,163,184,0.10))", ring: "rgba(148,163,184,0.55)" },
           ] as const).map((t) => {
             const active = listMode === t.key;
             return (
@@ -1135,67 +981,6 @@ export function App() {
             );
           })}
         </div>
-
-        {!isOption && (
-          <div className="card mt-2 grid grid-cols-2 gap-1.5 p-1.5" role="group" aria-label="Choose main or 5 Pillars view">
-            {([
-              { key: "main", title: isList2 ? "halal" : "clean business" },
-              { key: "pillars", title: "5 Pillars" },
-            ] as const).map((t) => {
-              const active = (isList2 ? list2View : list1View) === t.key;
-              return (
-                <button key={t.key} type="button" aria-pressed={active}
-                  onClick={() => (isList2 ? setList2View(t.key) : setList1View(t.key))}
-                  className="flex min-h-9 items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-extrabold tracking-tight"
-                  style={active
-                    ? { color: isList2 ? "var(--accent)" : "#f7b955", background: isList2 ? "linear-gradient(180deg, rgba(18,214,154,0.20), rgba(0,192,135,0.09))" : "linear-gradient(180deg, rgba(247,185,85,0.20), rgba(247,185,85,0.09))", boxShadow: `inset 0 0 0 1.5px ${isList2 ? "rgba(0,214,150,0.5)" : "rgba(247,185,85,0.5)"}` }
-                    : { color: "var(--dim)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.05)" }}>
-                  {t.key === "pillars" ? <Landmark size={14} strokeWidth={2.5} aria-hidden /> : isList2 ? <BadgeCheck size={14} strokeWidth={2.5} aria-hidden /> : <ShieldCheck size={14} strokeWidth={2.5} aria-hidden />}
-                  {t.title}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {isOption && (
-          <>
-            <div className="card mt-2 grid grid-cols-2 gap-1.5 p-1.5" role="group" aria-label="Choose Equities by volume or open interest">
-              {([
-                { key: "vol", title: "Equities (Vol)" },
-                { key: "oi", title: "Equities (OI)" },
-              ] as const).map((t) => (
-                <button key={t.key} type="button" aria-pressed={optionRank === t.key} onClick={() => setOptionRank(t.key)}
-                  className="flex min-h-9 items-center justify-center rounded-xl px-2.5 text-xs font-extrabold tracking-tight"
-                  style={optionRank === t.key
-                    ? { color: "#aab8c5", background: "linear-gradient(180deg, rgba(148,163,184,0.20), rgba(148,163,184,0.09))", boxShadow: "inset 0 0 0 1.5px rgba(148,163,184,0.5)" }
-                    : { color: "var(--dim)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.05)" }}>
-                  {t.title}
-                </button>
-              ))}
-            </div>
-            <div className="card mt-2 grid grid-cols-2 gap-1.5 p-1.5" role="group" aria-label="Choose clean business or halal options">
-              {([
-                { key: "clean", title: "clean business", color: "#f7b955", bg: "linear-gradient(180deg, rgba(247,185,85,0.20), rgba(247,185,85,0.09))", ring: "rgba(247,185,85,0.5)" },
-                { key: "halal", title: "halal", color: "var(--accent)", bg: "linear-gradient(180deg, rgba(18,214,154,0.20), rgba(0,192,135,0.09))", ring: "rgba(0,214,150,0.5)" },
-              ] as const).map((t) => (
-                <button key={t.key} type="button" aria-pressed={optionList === t.key} onClick={() => setOptionList(t.key)}
-                  className="flex min-h-9 items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-extrabold tracking-tight"
-                  style={optionList === t.key
-                    ? { color: t.color, background: t.bg, boxShadow: `inset 0 0 0 1.5px ${t.ring}` }
-                    : { color: "var(--dim)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.05)" }}>
-                  {t.key === "halal" ? <BadgeCheck size={14} strokeWidth={2.5} aria-hidden /> : <ShieldCheck size={14} strokeWidth={2.5} aria-hidden />}
-                  {t.title}
-                </button>
-              ))}
-            </div>
-            {optionsQuery.data && (
-              <p className="num mt-2 px-1 text-[11px] text-[var(--dim2)]">
-                Options data as of {fmtEt(optionRank === "vol" ? optionsQuery.data.volAsOf : optionsQuery.data.oiAsOf)} · 15-min delayed
-              </p>
-            )}
-          </>
-        )}
 
         {refresh.isError && (
           <p className="mt-3 rounded-xl bg-[var(--loss-bg)] px-4 py-3 text-sm font-medium" style={{ color: "var(--loss)" }}>
