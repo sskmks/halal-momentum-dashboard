@@ -1,16 +1,16 @@
 // Accounts + Stripe subscription paywall for MTS website.
 //
-// Pricing (Shahid, Dec 18): $9.99/month. Trial code MTS99: $0.99
-// charged today for 3 days, then $9.99/month unless cancelled.
-// Free code MTSFREE: $0 charged today, 3-day free trial, then
-// $9.99/month unless cancelled. Stripe mechanism: Checkout Session
-// (mode=subscription) with the $9.99/mo recurring price; with the
-// paid trial code we add a $0.99 one-time line item (charged today)
-// and subscription_data[trial_period_days]=3, which delays the
-// first $9.99 charge by 3 days; with the free code we set only
-// trial_period_days=3 (no one-time line item, $0 due today). Card
-// is collected up front (payment_method_collection=always) and
-// terms are shown on the paywall and in Checkout custom text.
+// Pricing (Shahid, Dec 18, revised): $5.99/month. Free trial code
+// MTSFREE: $0 charged today, 3-day free trial, then $5.99/month
+// unless cancelled. The old $0.99 trial code MTS99 is retired and
+// now aliases to the same free trial, so anyone holding it still
+// gets the free 3 days. Stripe mechanism: Checkout Session
+// (mode=subscription) with the $5.99/mo recurring price; with a
+// trial code we set only subscription_data[trial_period_days]=3
+// (no one-time line item, $0 due today), which delays the first
+// $5.99 charge by 3 days. Card is collected up front
+// (payment_method_collection=always) and terms are shown on the
+// paywall and in Checkout custom text.
 //
 // Safety: the paywall only locks data when PAYWALL_ENABLED=1 AND
 // Stripe is configured. Until Shahid connects Stripe and the
@@ -35,8 +35,7 @@ export interface BillingEnv {
   STRIPE_WEBHOOK_SECRET?: string;
 }
 
-export const PRICE_CENTS = 999;
-export const TRIAL_CENTS = 99;
+export const PRICE_CENTS = 599;
 export const TRIAL_DAYS = 3;
 export const DEFAULT_TRIAL_CODE = "MTS99";
 export const DEFAULT_FREE_TRIAL_CODE = "MTSFREE";
@@ -79,16 +78,20 @@ export function normalizeEmail(email: string): string {
 export function validEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 254;
 }
-export type TrialKind = "paid" | "free";
-/** Which trial a code unlocks: MTS99 = $0.99 for 3 days, MTSFREE = $0 for 3 days. */
+export type TrialKind = "free";
+/**
+ * Which trial a code unlocks. Both codes give the same free trial:
+ * MTSFREE is the current code; MTS99 (the retired $0.99 code) is
+ * kept as an alias so anyone holding it still gets the free 3 days.
+ */
 export function trialKindForCode(env: BillingEnv, code: string | undefined): TrialKind | null {
   if (!code) return null;
   const given = code.trim().toUpperCase();
   if (!given) return null;
-  const paid = (env.TRIAL_CODE || DEFAULT_TRIAL_CODE).trim().toUpperCase();
+  const legacy = (env.TRIAL_CODE || DEFAULT_TRIAL_CODE).trim().toUpperCase();
   const free = (env.FREE_TRIAL_CODE || DEFAULT_FREE_TRIAL_CODE).trim().toUpperCase();
   if (given === free) return "free";
-  if (given === paid) return "paid";
+  if (given === legacy) return "free";
   return null;
 }
 export function trialCodeMatches(env: BillingEnv, code: string | undefined): boolean {
@@ -173,7 +176,6 @@ export function checkoutParams(opts: {
   userId: string;
   email: string;
   origin: string;
-  trial: boolean;
   freeTrial?: boolean;
   customerId?: string | null;
 }): Record<string, string> {
@@ -193,21 +195,11 @@ export function checkoutParams(opts: {
     cancel_url: `${opts.origin}/?checkout=cancelled`,
     payment_method_collection: "always",
     "custom_text[submit][message]": opts.freeTrial
-      ? "Free for 3 days, then $9.99/month. Cancel anytime before the 3 days end and you will not be charged."
-      : opts.trial
-        ? "$0.99 today for 3 days, then $9.99/month. Cancel anytime before the 3 days end and you will not be charged $9.99."
-        : "$9.99/month. Cancel anytime.",
+      ? "Free for 3 days, then $5.99/month. Cancel anytime before the 3 days end and you will not be charged."
+      : "$5.99/month. Cancel anytime.",
   };
   if (opts.customerId) p.customer = opts.customerId;
   else p.customer_email = opts.email;
-  if (opts.trial) {
-    p["line_items[1][quantity]"] = "1";
-    p["line_items[1][price_data][currency]"] = "usd";
-    p["line_items[1][price_data][unit_amount]"] = String(TRIAL_CENTS);
-    p["line_items[1][price_data][product_data][name]"] = "MTS 3-day trial";
-    p["subscription_data[trial_period_days]"] = String(TRIAL_DAYS);
-    p["metadata[trial]"] = "1";
-  }
   if (opts.freeTrial) {
     // Free trial: trial period only — NO one-time line item, $0 due today.
     p["subscription_data[trial_period_days]"] = String(TRIAL_DAYS);
@@ -477,7 +469,6 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
         userId: user.id,
         email: user.email,
         origin,
-        trial: kind === "paid",
         freeTrial: kind === "free",
         customerId: user.stripe_customer_id,
       }),
