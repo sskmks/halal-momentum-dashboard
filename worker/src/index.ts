@@ -36,7 +36,7 @@
 // and why the in-code ET gate (not the cron expression) is the
 // authority on the window.
 
-import { Actions, ctxFor, getDb, setHalalMaxPerScan, setScanEnrichDeadlineMs, type Env } from "./server";
+import { Actions, ctxFor, getDb, getSigninPreview, setHalalMaxPerScan, setScanEnrichDeadlineMs, type Env } from "./server";
 import { currentUser, entitledNow, freeWithAccount, handleBilling, paywallEnforced } from "./billing";
 import { answerQuestion, MAX_QUESTION_CHARS } from "./assistant";
 
@@ -174,6 +174,20 @@ export default {
       const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
       const reply = await answerQuestion(env, question, history, ip);
       return json(reply);
+    }
+    // Sign-in screen preview: also BEFORE the paywall gate, on
+    // purpose — a signed-out visitor sees the top 5 rows of the
+    // halal view from the stored snapshot (getSigninPreview trims
+    // to 5 minimal rows server-side; the full list stays behind
+    // sign-in). On any failure it answers with zero rows so the
+    // client simply hides the preview and the form still works.
+    if (url.pathname === "/api/preview" && request.method === "POST") {
+      try {
+        return json(await getSigninPreview(getDb(env)));
+      } catch (e) {
+        console.error("[api] preview failed", e);
+        return json({ rows: [], marketOpen: false, live: false, asOf: null });
+      }
     }
     const m = /^\/api\/([A-Za-z]+)$/.exec(url.pathname);
     if (m && request.method === "POST") {
