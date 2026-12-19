@@ -3,28 +3,44 @@ import assert from "node:assert/strict";
 // @ts-expect-error bundled by tests/run.mjs
 import {
   checkoutParams, hashPassword, isEntitled, paywallEnforced,
-  trialCodeMatches, verifyPassword, verifyStripeSignature,
+  trialCodeMatches, trialKindForCode, verifyPassword, verifyStripeSignature,
 } from "../build-test/billing.mjs";
 
 const base = { userId: "u1", email: "a@b.com", origin: "https://mts.halalmts.workers.dev" };
 
-test("checkout: $9.99/mo, no trial without code", () => {
-  const p = checkoutParams({ ...base, trial: false });
+test("checkout: $5.99/mo, no trial without code", () => {
+  const p = checkoutParams({ ...base });
   assert.equal(p.mode, "subscription");
-  assert.equal(p["line_items[0][price_data][unit_amount]"], "999");
+  assert.equal(p["line_items[0][price_data][unit_amount]"], "599");
   assert.equal(p["line_items[0][price_data][recurring][interval]"], "month");
   assert.equal(p["subscription_data[trial_period_days]"], undefined);
   assert.equal(p["line_items[1][price_data][unit_amount]"], undefined);
-  assert.match(p["custom_text[submit][message]"], /\$9\.99\/month/);
+  assert.match(p["custom_text[submit][message]"], /\$5\.99\/month/);
 });
 
-test("checkout: trial code = $0.99 today + 3-day trial then $9.99/mo", () => {
-  const p = checkoutParams({ ...base, trial: true });
-  assert.equal(p["line_items[1][price_data][unit_amount]"], "99");
-  assert.equal(p["line_items[1][price_data][recurring][interval]"], undefined);
+test("checkout: free code = $0 today + 3-day trial then $5.99/mo, no one-time line item", () => {
+  const p = checkoutParams({ ...base, freeTrial: true });
+  assert.equal(p.mode, "subscription");
+  assert.equal(p["line_items[0][price_data][unit_amount]"], "599");
   assert.equal(p["subscription_data[trial_period_days]"], "3");
-  assert.match(p["custom_text[submit][message]"], /\$0\.99 today for 3 days, then \$9\.99\/month/);
+  assert.equal(p["line_items[1][price_data][unit_amount]"], undefined);
+  assert.equal(p["line_items[1][quantity]"], undefined);
+  assert.equal(p["metadata[trial]"], "free");
+  assert.match(p["custom_text[submit][message]"], /Free for 3 days, then \$5\.99\/month/);
   assert.equal(p.payment_method_collection, "always");
+});
+
+test("trial kinds: MTSFREE is free, retired MTS99 aliases to free, wrong code is neither", () => {
+  assert.equal(trialKindForCode({}, "MTSFREE"), "free");
+  assert.equal(trialKindForCode({}, " mtsfree "), "free");
+  assert.equal(trialKindForCode({}, "MTS99"), "free");
+  assert.equal(trialKindForCode({}, "mts99"), "free");
+  assert.equal(trialKindForCode({}, "NOPE"), null);
+  assert.equal(trialKindForCode({}, undefined), null);
+  assert.equal(trialCodeMatches({}, "MTSFREE"), true);
+  assert.equal(trialCodeMatches({}, "MTS99"), true);
+  assert.equal(trialKindForCode({ FREE_TRIAL_CODE: "FREE3" }, "free3"), "free");
+  assert.equal(trialKindForCode({ FREE_TRIAL_CODE: "FREE3" }, "MTSFREE"), null);
 });
 
 test("trial code match is case-insensitive, wrong code rejected", () => {
