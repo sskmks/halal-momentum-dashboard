@@ -14,6 +14,15 @@
 // Shahid can review the questions the helper could NOT answer and
 // improve the info sheet. Only the text the visitor typed is stored:
 // no IP, no account, no personal data is collected by this code.
+//
+// Greeting rule (Dec 19, Shahid): "Assalamu alaikum" is said ONLY in
+// the helper's FIRST reply of a conversation — never in later
+// replies. The client already sends the conversation history with
+// each question (and skips its own static welcome bubble), so a
+// history with no prior assistant message means this is the first
+// reply. buildMessages() instructs the model accordingly per turn,
+// and finalizeModelReply() strips a leading greeting from non-first
+// replies as a safety net.
 
 import type { Env } from "./server";
 
@@ -83,10 +92,16 @@ ACCOUNTS
 `.trim();
 
 export const ASSISTANT_SYSTEM_PROMPT = `
-Assalamu alaikum. You are the MTS website helper — a respectful Muslim
-assistant for halalmts.com. Speak with polite Islamic etiquette: you
-may greet with "Assalamu alaikum", be warm, honest and brief. No
-slang. Keep answers short (1–4 sentences unless a list is clearer).
+You are the MTS website helper — a respectful Muslim assistant for
+halalmts.com. Speak with polite Islamic etiquette: be warm, honest
+and brief. No slang. Keep answers short (1–4 sentences unless a
+list is clearer).
+
+GREETING RULE — the greeting "Assalamu alaikum" belongs ONLY in
+your FIRST reply of a conversation, never in later replies. A
+GREETING RULE note is appended to these instructions for each
+question, telling you whether this is your first reply; follow it
+exactly.
 
 GROUNDING RULE — you may ONLY use facts from the MTS INFO SHEET below.
 Never invent features, prices, numbers, stock names, or results. If
@@ -226,8 +241,59 @@ function stripMarkerAt(text: string, at: number): string {
   return rest ? rest.charAt(0).toUpperCase() + rest.slice(1) : "";
 }
 
-export function finalizeModelReply(raw: string): AssistantReply {
+export interface ChatHistoryMessage {
+  role: string;
+  content: string;
+}
+
+// The client sends the conversation history with every question and
+// skips its own static welcome bubble, so the FIRST reply is exactly
+// the one whose history contains no prior assistant message.
+export function hasPriorAssistantMessage(history: ChatHistoryMessage[] = []): boolean {
+  return history.some(
+    (m) => m.role === "assistant" && typeof m.content === "string" && m.content.trim().length > 0,
+  );
+}
+
+export function greetingInstruction(isFirstReply: boolean): string {
+  return isFirstReply
+    ? 'GREETING RULE FOR THIS REPLY — this is your FIRST reply in this conversation: begin your reply with "Assalamu alaikum." and then answer (refusals still begin with the refusal marker, as instructed below).'
+    : 'GREETING RULE FOR THIS REPLY — you have ALREADY greeted the visitor earlier in this conversation: do NOT say "Assalamu alaikum" or any other greeting again. Answer directly, with no greeting.';
+}
+
+// Remove a leading "Assalamu alaikum…" greeting sentence/clause from
+// a reply. Handles the sentence form ("Assalamu alaikum. …"), the
+// welcome form ("Assalamu alaikum, and welcome to MTS. …"), the long
+// form ("Assalamu alaikum wa rahmatullahi wa barakatuh. …") and the
+// comma form ("Assalamu alaikum, …"). If nothing would be left, the
+// original text is returned unchanged.
+export function stripLeadingGreeting(raw: string): string {
   const text = raw.trim();
+  const patterns = [
+    /^\s*Assalamu alaikum(?:\s+wa\s+rahmatullahi\s+wa\s+barakatuh)?\s*,\s*(?:and\s+)?welcome\b[^.!?]*[.!?]\s*/i,
+    /^\s*Assalamu alaikum(?:\s+wa\s+rahmatullahi\s+wa\s+barakatuh)?\s*[.!]\s*/i,
+    /^\s*Assalamu alaikum\s*,\s*/i,
+  ];
+  for (const re of patterns) {
+    if (re.test(text)) {
+      const rest = text.replace(re, "").trim();
+      if (rest) return rest.charAt(0).toUpperCase() + rest.slice(1);
+    }
+  }
+  return text;
+}
+
+export function finalizeModelReply(
+  raw: string,
+  options: { isFirstReply?: boolean } = {},
+): AssistantReply {
+  const isFirstReply = options.isFirstReply ?? true;
+  // Safety net for the greeting rule: on a non-first reply, a leading
+  // "Assalamu alaikum…" greeting sentence is stripped BEFORE the
+  // refusal-marker logic runs, so an answered reply loses only the
+  // greeting, and a genuine refusal keeps its marker wording intact
+  // (it just loses the repeated greeting in front of it).
+  const text = isFirstReply ? raw.trim() : stripLeadingGreeting(raw);
 
   // Where does a leading refusal marker sit, if anywhere? Either at
   // the very start, or immediately after the greeting.
@@ -256,13 +322,17 @@ export function finalizeModelReply(raw: string): AssistantReply {
   return { answer: (greeting + rest).slice(0, 1500), status: "answered" };
 }
 
-export function buildMessages(question: string, history: { role: string; content: string }[] = []) {
+export function buildMessages(question: string, history: ChatHistoryMessage[] = []) {
   const cleanHistory = history
     .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
     .slice(-6)
     .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_QUESTION_CHARS) }));
+  const isFirstReply = !hasPriorAssistantMessage(cleanHistory);
   return [
-    { role: "system", content: ASSISTANT_SYSTEM_PROMPT },
+    {
+      role: "system",
+      content: `${ASSISTANT_SYSTEM_PROMPT}\n\n${greetingInstruction(isFirstReply)}`,
+    },
     ...cleanHistory,
     { role: "user", content: question },
   ];
@@ -309,10 +379,14 @@ function throttled(ip: string, now: number): boolean {
 export async function answerQuestion(
   env: Env,
   question: string,
-  history: { role: string; content: string }[] = [],
+  history: ChatHistoryMessage[] = [],
   ip = "unknown",
 ): Promise<AssistantReply> {
   const q = question.trim().slice(0, MAX_QUESTION_CHARS);
+  // "Assalamu alaikum" only in the first reply of the conversation:
+  // no prior assistant message in the history the client sent.
+  const isFirstReply = !hasPriorAssistantMessage(history);
+  const greetingPrefix = isFirstReply ? "Assalamu alaikum. " : "";
 
   if (throttled(ip, Date.now())) {
     const reply: AssistantReply = {
@@ -333,7 +407,8 @@ export async function answerQuestion(
   if (!env.AI) {
     const reply: AssistantReply = {
       answer:
-        "Assalamu alaikum. The helper is not available right now. For MTS basics: it is a live halal momentum screener, $5.99/month, and codes MTSFREE and MTS99 give a free 3-day trial. Screening tool only — not financial advice.",
+        greetingPrefix +
+        "The helper is not available right now. For MTS basics: it is a live halal momentum screener, $5.99/month, and codes MTSFREE and MTS99 give a free 3-day trial. Screening tool only — not financial advice.",
       status: "refused",
     };
     await logExchange(env, q, reply);
@@ -348,14 +423,15 @@ export async function answerQuestion(
     })) as { response?: string };
     const text = (out.response ?? "").trim();
     if (!text) throw new Error("empty model response");
-    const reply = finalizeModelReply(text);
+    const reply = finalizeModelReply(text, { isFirstReply });
     await logExchange(env, q, reply);
     return reply;
   } catch (e) {
     console.error("[assistant] model failed", e);
     const reply: AssistantReply = {
       answer:
-        "Assalamu alaikum. I could not answer just now — please try again in a moment. For MTS basics: it is a live halal momentum screener, $5.99/month, and codes MTSFREE and MTS99 give a free 3-day trial.",
+        greetingPrefix +
+        "I could not answer just now — please try again in a moment. For MTS basics: it is a live halal momentum screener, $5.99/month, and codes MTSFREE and MTS99 give a free 3-day trial.",
       status: "refused",
     };
     await logExchange(env, q, reply);
