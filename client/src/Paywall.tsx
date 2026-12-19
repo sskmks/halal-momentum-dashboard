@@ -8,6 +8,8 @@ import { SocialLinks } from "./SocialLinks";
 
 interface Me {
   paywallEnabled: boolean;
+  // Free-with-account mode: sign-in required, every account entitled.
+  freeWithAccount?: boolean;
   stripeConfigured: boolean;
   entitled: boolean;
   user: { email: string; entitled: boolean; isOwner: boolean } | null;
@@ -56,14 +58,16 @@ export function Gate({ children }: { children: ReactNode }) {
     return (
       <>
         {children}
-        {me.paywallEnabled && me.user && <AccountButton email={me.user.email} isOwner={me.user.isOwner} />}
+        {me.paywallEnabled && me.user && (
+          <AccountButton email={me.user.email} isOwner={me.user.isOwner} showBilling={!me.freeWithAccount} />
+        )}
       </>
     );
   }
   return <Paywall me={me} reload={load} />;
 }
 
-function AccountButton({ email, isOwner }: { email: string; isOwner: boolean }) {
+function AccountButton({ email, isOwner, showBilling = true }: { email: string; isOwner: boolean; showBilling?: boolean }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const portal = async () => {
@@ -84,7 +88,7 @@ function AccountButton({ email, isOwner }: { email: string; isOwner: boolean }) 
       {open && (
         <div className="mb-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-left shadow-xl">
           <div className="mb-2 max-w-[220px] truncate text-xs text-[var(--dim)]">{email}</div>
-          {!isOwner && (
+          {!isOwner && showBilling && (
             <button type="button" disabled={busy} onClick={portal} className="mb-1 block w-full rounded-lg bg-[var(--surface2)] px-3 py-2 text-sm font-semibold text-[var(--text)]">
               Manage / cancel
             </button>
@@ -113,6 +117,9 @@ function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const loggedIn = Boolean(me.user);
+  // Free-with-account mode: sign-in only — no price, no code, no
+  // checkout. A signed-in user is entitled, so auth alone unlocks.
+  const freeMode = Boolean(me.freeWithAccount);
   // MTS99 is a retired code that now aliases to the same free trial.
   const isFreeCode = ["MTSFREE", "MTS99"].includes(code.trim().toUpperCase());
 
@@ -128,6 +135,13 @@ function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
     try {
       if (!loggedIn) {
         await req(`/api/auth/${mode}`, { email, password });
+      }
+      if (freeMode) {
+        // Entitled the moment the session exists — reload /me and
+        // the Gate swaps this screen for the dashboard.
+        await reload();
+        setBusy(false);
+        return;
       }
       await checkout(code.trim());
     } catch (err) {
@@ -146,13 +160,21 @@ function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
         <div className="text-center">
           <div className="text-3xl font-black tracking-tight text-[var(--text)]">MTS</div>
           <div className="mt-1 text-sm text-[var(--dim)]">Halal Momentum — live</div>
-          <div className="mt-5 text-4xl font-black text-[var(--text)]">
-            $5.99<span className="text-base font-semibold text-[var(--dim)]">/month</span>
-          </div>
-          <div className="mt-2 text-sm font-semibold text-[var(--accent)]">
-            Code MTSFREE: free for 3 days, then $5.99/month
-          </div>
-          <div className="mt-1 text-xs text-[var(--dim)]">Cancel anytime.</div>
+          {freeMode ? (
+            <div className="mt-5 text-sm font-semibold text-[var(--accent)]">
+              Free — just sign in.
+            </div>
+          ) : (
+            <>
+              <div className="mt-5 text-4xl font-black text-[var(--text)]">
+                $5.99<span className="text-base font-semibold text-[var(--dim)]">/month</span>
+              </div>
+              <div className="mt-2 text-sm font-semibold text-[var(--accent)]">
+                Code MTSFREE: free for 3 days, then $5.99/month
+              </div>
+              <div className="mt-1 text-xs text-[var(--dim)]">Cancel anytime.</div>
+            </>
+          )}
         </div>
 
         <div className="mt-6 space-y-3">
@@ -162,7 +184,9 @@ function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
               <input className={input} type="password" required minLength={8} autoComplete={mode === "register" ? "new-password" : "current-password"} placeholder="Password (8+ characters)" value={password} onChange={(e) => setPassword(e.target.value)} />
             </>
           )}
-          <input className={input} type="text" autoComplete="off" placeholder="Trial code (optional)" value={code} onChange={(e) => setCode(e.target.value)} />
+          {!freeMode && (
+            <input className={input} type="text" autoComplete="off" placeholder="Trial code (optional)" value={code} onChange={(e) => setCode(e.target.value)} />
+          )}
         </div>
 
         {error && <div className="mt-3 rounded-xl bg-[var(--loss-bg)] px-4 py-2.5 text-sm font-semibold text-[var(--loss)]">{error}</div>}
@@ -172,13 +196,25 @@ function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
           disabled={busy}
           className="mt-5 w-full rounded-xl bg-[var(--accent)] px-4 py-3.5 text-base font-black text-black disabled:opacity-60"
         >
-          {busy ? "Opening secure checkout…" : isFreeCode ? "Start 3 days free" : "Subscribe — $5.99/month"}
+          {freeMode
+            ? busy
+              ? "Signing in…"
+              : mode === "register"
+                ? "Create free account"
+                : "Log in"
+            : busy
+              ? "Opening secure checkout…"
+              : isFreeCode
+                ? "Start 3 days free"
+                : "Subscribe — $5.99/month"}
         </button>
-        <div className="mt-2 text-center text-xs text-[var(--dim)]">
-          {isFreeCode
-            ? "$0 today, then $5.99/month after 3 days unless you cancel."
-            : "$5.99 today, then $5.99/month. Cancel anytime."}
-        </div>
+        {!freeMode && (
+          <div className="mt-2 text-center text-xs text-[var(--dim)]">
+            {isFreeCode
+              ? "$0 today, then $5.99/month after 3 days unless you cancel."
+              : "$5.99 today, then $5.99/month. Cancel anytime."}
+          </div>
+        )}
 
         {!loggedIn && (
           <button
