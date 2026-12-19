@@ -54,10 +54,11 @@ test("status label: exactly one label per row, by priority halal > clean > haram
   // and even when a source says "out" (the business screen passed it).
   assert.equal(label("clean", "check"), "clean");
   assert.equal(label("clean", "out"), "clean");
-  // Haram from either signal: haram business or a source "out" verdict.
+  // Haram comes from the business check only — a source "out" verdict
+  // on an unverified business does NOT make the label haram.
   assert.equal(label("haram", "check"), "haram");
   assert.equal(label("haram", "out"), "haram");
-  assert.equal(label("unknown", "out"), "haram");
+  assert.equal(label("unknown", "out"), "unknown");
   // Nothing verified yet -> unknown.
   assert.equal(label("unknown", "check"), "unknown");
   // The fixture rows agree too.
