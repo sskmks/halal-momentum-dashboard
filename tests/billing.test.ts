@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error bundled by tests/run.mjs
 import {
-  checkoutParams, hashPassword, isEntitled, paywallEnforced,
+  checkoutParams, entitledNow, freeWithAccount, gateActive, hashPassword, isEntitled, paywallEnforced,
   trialCodeMatches, trialKindForCode, verifyPassword, verifyStripeSignature,
 } from "../build-test/billing.mjs";
 
@@ -69,6 +69,50 @@ test("entitlement: owner free forever, active/trialing in, canceled out", () => 
   assert.equal(isEntitled(u({ subscription_status: "canceled", current_period_end: now + 100 }), now), false);
   assert.equal(isEntitled(u({ subscription_status: null }), now), false);
   assert.equal(isEntitled(u({ subscription_status: "past_due", current_period_end: now - 100 }), now), false);
+});
+
+test("free-with-account: var parsing and gate activation", () => {
+  assert.equal(freeWithAccount({}), false);
+  assert.equal(freeWithAccount({ FREE_WITH_ACCOUNT: "0" }), false);
+  assert.equal(freeWithAccount({ FREE_WITH_ACCOUNT: "1" }), true);
+  assert.equal(freeWithAccount({ FREE_WITH_ACCOUNT: "true" }), true);
+  // Free mode alone engages the gate (sign-in required) even with
+  // the paid paywall unconfigured; both off = gate off.
+  assert.equal(gateActive({ FREE_WITH_ACCOUNT: "1" }), true);
+  assert.equal(gateActive({}), false);
+  assert.equal(gateActive({ PAYWALL_ENABLED: "1", STRIPE_SECRET_KEY: "sk_test_x" }), true);
+  assert.equal(gateActive({ FREE_WITH_ACCOUNT: "0", PAYWALL_ENABLED: "0", STRIPE_SECRET_KEY: "sk_test_x" }), false);
+});
+
+test("free-with-account entitlement: signed-in non-subscriber in, logged-out out", () => {
+  const now = 1_800_000_000;
+  const u = (over: object) => ({ id: "1", email: "a@b.com", password_hash: "", stripe_customer_id: null, stripe_subscription_id: null, subscription_status: null, current_period_end: null, is_owner: 0, ...over });
+  const free = { FREE_WITH_ACCOUNT: "1", PAYWALL_ENABLED: "1", STRIPE_SECRET_KEY: "sk_test_x" };
+  // Any registered account passes in free mode — no subscription,
+  // no trial, even a canceled one; only a session is required.
+  assert.equal(entitledNow(free, u({}), now), true);
+  assert.equal(entitledNow(free, u({ subscription_status: "canceled", current_period_end: now - 100 }), now), true);
+  assert.equal(entitledNow(free, u({ is_owner: 1 }), now), true);
+  assert.equal(entitledNow(free, null, now), false);
+  // Free mode wins even if Stripe is missing (gate still requires login).
+  assert.equal(entitledNow({ FREE_WITH_ACCOUNT: "1" }, u({}), now), true);
+  assert.equal(entitledNow({ FREE_WITH_ACCOUNT: "1" }, null, now), false);
+});
+
+test("free mode OFF restores paid behavior exactly", () => {
+  const now = 1_800_000_000;
+  const u = (over: object) => ({ id: "1", email: "a@b.com", password_hash: "", stripe_customer_id: null, stripe_subscription_id: null, subscription_status: null, current_period_end: null, is_owner: 0, ...over });
+  const paid = { PAYWALL_ENABLED: "1", STRIPE_SECRET_KEY: "sk_test_x" };
+  const paidExplicitOff = { ...paid, FREE_WITH_ACCOUNT: "0" };
+  for (const env of [paid, paidExplicitOff]) {
+    assert.equal(entitledNow(env, u({}), now), false);
+    assert.equal(entitledNow(env, u({ subscription_status: "active", current_period_end: now + 100 }), now), true);
+    assert.equal(entitledNow(env, u({ is_owner: 1 }), now), true);
+    assert.equal(entitledNow(env, null, now), false);
+  }
+  // Gate fully off: everyone entitled (historical open-site /me state).
+  assert.equal(entitledNow({}, null, now), true);
+  assert.equal(entitledNow({ PAYWALL_ENABLED: "0" }, null, now), true);
 });
 
 test("password hash/verify", async () => {
