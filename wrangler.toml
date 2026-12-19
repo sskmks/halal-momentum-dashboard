@@ -66,9 +66,12 @@ run_worker_first = true
 # 3 days, then $5.99/mo; retired code MTS99 aliases to the same
 # free trial) ----
 # LIVE since Dec 18, 2026: Stripe secrets are set and the paywall is
-# enforced in production — PAYWALL_ENABLED must stay "1" here so a
-# deploy never silently turns the live paywall off. Owner email is
-# free forever.
+# enforced in production when PAYWALL_ENABLED is "1" here — a deploy
+# ships whatever value is below, so change it only on Shahid's word.
+# Dec 19, 2026: Shahid set the site FREE for everyone until he says
+# stop → PAYWALL_ENABLED = "0" (dashboard fully open, no sign-in).
+# Flip it back to "1" to re-enable the paywall. Owner email is free
+# forever either way.
 [vars]
 OWNER_EMAIL = "shahidullahshahid805@gmail.com"
-PAYWALL_ENABLED = "1"
+PAYWALL_ENABLED = "0"
