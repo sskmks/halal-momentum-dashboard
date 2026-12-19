@@ -2,6 +2,13 @@
 # Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
 name = "mts"
 main = "worker/src/index.ts"
+
+# Custom domains (attached Dec 18, 2026 via Workers Domains API; keep in
+# sync so a future `wrangler deploy` retains them).
+routes = [
+  { pattern = "halalmts.com", custom_domain = true },
+  { pattern = "www.halalmts.com", custom_domain = true },
+]
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
 
@@ -51,10 +58,12 @@ binding = "ASSETS"
 # application/octet-stream; iPhone downloaded the page as a file).
 run_worker_first = true
 
-# ---- Subscription paywall ($9.99/mo, $0.99 3-day trial code MTS99) ----
-# Paywall stays OFF until Stripe is connected: set secrets
-# STRIPE_SECRET_KEY + STRIPE_WEBHOOK_SECRET, then flip
-# PAYWALL_ENABLED to "1". Owner email is free forever.
+# ---- Subscription paywall ($9.99/mo; trial code MTS99 = $0.99 for
+# 3 days; free code MTSFREE = $0 for 3 days, then $9.99/mo) ----
+# LIVE since Dec 18, 2026: Stripe secrets are set and the paywall is
+# enforced in production — PAYWALL_ENABLED must stay "1" here so a
+# deploy never silently turns the live paywall off. Owner email is
+# free forever.
 [vars]
 OWNER_EMAIL = "shahidullahshahid805@gmail.com"
-PAYWALL_ENABLED = "0"
+PAYWALL_ENABLED = "1"
