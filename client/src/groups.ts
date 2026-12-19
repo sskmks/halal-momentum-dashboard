@@ -37,20 +37,19 @@ export function isCheckRow(row: GroupRowLike, mode: ListMode): boolean {
   return mode === "list2" ? row.list2Verdict === "check" : row.businessStatus === "unknown";
 }
 
-// Tiny per-row status label, shown only in the Top Gainers ("all")
-// group, where a row's status isn't implied by the view itself. Exactly
-// one label per row, by priority:
-//   1. halal          — list2Verdict "halal" (a source verified it)
-//   2. business clean — businessStatus "clean" (business-only screen)
-//   3. haram          — businessStatus "haram" or list2Verdict "out"
-//   4. check          — everything else (not verified yet)
-export type StatusLabelKind = "halal" | "clean" | "haram" | "check";
+// Tiny per-row status label, shown beside the ticker in every list
+// view. Exactly one label per row, by priority:
+//   1. halal   — list2Verdict "halal" (a source verified it)
+//   2. clean   — businessStatus "clean" (business-only screen)
+//   3. haram   — businessStatus "haram" or list2Verdict "out"
+//   4. unknown — everything else (not verified yet)
+export type StatusLabelKind = "halal" | "clean" | "haram" | "unknown";
 
 export function statusLabelKind(row: GroupRowLike): StatusLabelKind {
   if (row.list2Verdict === "halal") return "halal";
   if (row.businessStatus === "clean") return "clean";
   if (row.businessStatus === "haram" || row.list2Verdict === "out") return "haram";
-  return "check";
+  return "unknown";
 }
 
 export function groupRows<T extends GroupRowLike>(rows: readonly T[], mode: ListMode, group: CardGroup): T[] {
