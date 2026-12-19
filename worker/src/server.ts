@@ -64,7 +64,9 @@ export interface Env {
   API_TOKEN?: string;
   // Subscription paywall (billing.ts). All optional; paywall stays
   // off until PAYWALL_ENABLED=1 and STRIPE_SECRET_KEY is set.
+  // FREE_WITH_ACCOUNT=1: sign-in required, any account entitled.
   PAYWALL_ENABLED?: string;
+  FREE_WITH_ACCOUNT?: string;
   OWNER_EMAIL?: string;
   TRIAL_CODE?: string;
   SITE_URL?: string;
