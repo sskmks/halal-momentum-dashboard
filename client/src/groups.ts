@@ -41,14 +41,14 @@ export function isCheckRow(row: GroupRowLike, mode: ListMode): boolean {
 // view. Exactly one label per row, by priority:
 //   1. halal   — list2Verdict "halal" (a source verified it)
 //   2. clean   — businessStatus "clean" (business-only screen)
-//   3. haram   — businessStatus "haram" or list2Verdict "out"
+//   3. haram   — businessStatus "haram"
 //   4. unknown — everything else (not verified yet)
 export type StatusLabelKind = "halal" | "clean" | "haram" | "unknown";
 
 export function statusLabelKind(row: GroupRowLike): StatusLabelKind {
   if (row.list2Verdict === "halal") return "halal";
   if (row.businessStatus === "clean") return "clean";
-  if (row.businessStatus === "haram" || row.list2Verdict === "out") return "haram";
+  if (row.businessStatus === "haram") return "haram";
   return "unknown";
 }
 
