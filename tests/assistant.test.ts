@@ -15,6 +15,9 @@ import {
   classifyQuestion,
   detectRefusal,
   finalizeModelReply,
+  greetingInstruction,
+  hasPriorAssistantMessage,
+  stripLeadingGreeting,
 } from "../build-test/assistant.mjs";
 
 test("info sheet carries the current pricing and trial facts", () => {
@@ -139,6 +142,102 @@ test("finalizeModelReply keeps genuine refusals untouched", () => {
   assert.ok(fatwa.answer.startsWith(REFUSAL_MARKER));
   const bare = finalizeModelReply(`${REFUSAL_MARKER}.`);
   assert.equal(bare.status, "refused");
+});
+
+test("greeting rule: 'Assalamu alaikum' only in the first reply", () => {
+  // The base prompt states the rule…
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /GREETING RULE/);
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /ONLY in\s+your FIRST reply/);
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /never in later replies/);
+  // …and the per-turn instruction flips with the history.
+  assert.match(greetingInstruction(true), /FIRST reply in this conversation/);
+  assert.match(greetingInstruction(true), /Assalamu alaikum/);
+  assert.match(greetingInstruction(false), /ALREADY greeted/);
+  assert.match(greetingInstruction(false), /do NOT say "Assalamu alaikum"/);
+  // First-reply detection keys on prior ASSISTANT messages only
+  // (the client skips its static welcome bubble when sending history).
+  assert.equal(hasPriorAssistantMessage([]), false);
+  assert.equal(hasPriorAssistantMessage([{ role: "user", content: "hi" }]), false);
+  assert.equal(
+    hasPriorAssistantMessage([
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "Assalamu alaikum. …" },
+    ]),
+    true,
+  );
+});
+
+test("buildMessages instructs the greeting only when no prior assistant reply", () => {
+  const first = buildMessages("How much is it?", []);
+  assert.match(first[0].content, /GREETING RULE FOR THIS REPLY/);
+  assert.match(first[0].content, /FIRST reply in this conversation/);
+  const later = buildMessages("And the trial?", [
+    { role: "user", content: "How much is it?" },
+    { role: "assistant", content: "Assalamu alaikum. MTS is free for the first 3 days…" },
+  ]);
+  assert.match(later[0].content, /ALREADY greeted/);
+  assert.match(later[0].content, /Answer directly, with no greeting/);
+  assert.doesNotMatch(later[0].content, /FIRST reply in this conversation: begin/);
+});
+
+test("finalizeModelReply keeps the greeting on the first reply", () => {
+  const explicit = finalizeModelReply(
+    "Assalamu alaikum. MTS is free for the first 3 days with code MTSFREE or MTS99, then $5.99/month.",
+    { isFirstReply: true },
+  );
+  assert.equal(explicit.status, "answered");
+  assert.ok(explicit.answer.startsWith("Assalamu alaikum."));
+  // Default (no options) is the first-reply behaviour, as before.
+  const byDefault = finalizeModelReply("Assalamu alaikum. MTS is a live halal momentum screener.");
+  assert.ok(byDefault.answer.startsWith("Assalamu alaikum."));
+});
+
+test("finalizeModelReply strips the greeting from later replies", () => {
+  const sentence = finalizeModelReply(
+    "Assalamu alaikum. MTS is free for the first 3 days with code MTSFREE or MTS99, then $5.99/month.",
+    { isFirstReply: false },
+  );
+  assert.equal(sentence.status, "answered");
+  assert.doesNotMatch(sentence.answer, /Assalamu alaikum/i);
+  assert.ok(sentence.answer.startsWith("MTS is free for the first 3 days"));
+  const welcome = finalizeModelReply(
+    "Assalamu alaikum, and welcome to MTS. The halal list shows stocks confirmed halal by an independent screening source.",
+    { isFirstReply: false },
+  );
+  assert.equal(welcome.status, "answered");
+  assert.doesNotMatch(welcome.answer, /Assalamu alaikum/i);
+  assert.ok(welcome.answer.startsWith("The halal list shows stocks"));
+});
+
+test("later-reply refusals lose only the greeting, wording otherwise intact", () => {
+  const refusal = finalizeModelReply(
+    `Assalamu alaikum. ${REFUSAL_MARKER}, but I can explain how MTS works. MTS is a screening tool only — not financial advice — so I can't recommend buying or selling any stock.`,
+    { isFirstReply: false },
+  );
+  assert.equal(refusal.status, "refused");
+  assert.ok(refusal.answer.startsWith(REFUSAL_MARKER));
+  assert.doesNotMatch(refusal.answer, /Assalamu alaikum/i);
+  // Greeting + stray marker + a real answer on a later reply: both go.
+  const stray = finalizeModelReply(
+    `Assalamu alaikum. ${REFUSAL_MARKER}. The Clean Business list on MTS shows stocks that pass a business-only screen, which looks at what the company actually does (its sector, industry, and business).`,
+    { isFirstReply: false },
+  );
+  assert.equal(stray.status, "answered");
+  assert.doesNotMatch(stray.answer, /Assalamu alaikum/i);
+  assert.doesNotMatch(stray.answer, /can't help with that/i);
+  assert.ok(stray.answer.startsWith("The Clean Business list"));
+});
+
+test("stripLeadingGreeting handles the greeting forms and leaves other text alone", () => {
+  assert.equal(stripLeadingGreeting("Assalamu alaikum. MTS costs…"), "MTS costs…");
+  assert.equal(
+    stripLeadingGreeting("Assalamu alaikum wa rahmatullahi wa barakatuh. MTS costs…"),
+    "MTS costs…",
+  );
+  assert.equal(stripLeadingGreeting("Assalamu alaikum, MTS costs…"), "MTS costs…");
+  assert.equal(stripLeadingGreeting("MTS costs…"), "MTS costs…");
+  // A lone greeting is returned unchanged rather than blanked.
+  assert.equal(stripLeadingGreeting("Assalamu alaikum."), "Assalamu alaikum.");
 });
 
 test("finalizeModelReply strips a stray marker from a real answer", () => {
