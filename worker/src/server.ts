@@ -97,9 +97,9 @@ const WEBULL_PAGES = 2; // follow Webull's top 200, like the app's list
 
 // The stored snapshot holds Webull's whole fetched ranking (up to the
 // top 200) — since Dec 3 List 1 has no price rule, so nothing is
-// trimmed by price before storing; only the 5 Pillars' $2-$20
-// pillar is applied at read time (List 2's price rule was removed
-// Dec 3, like List 1's before it).
+// trimmed by price before storing (List 2's price rule was removed
+// Dec 3, like List 1's before it; the last price-based list rule,
+// the 5 Pillars filter, was removed entirely Dec 19).
 const MAX_STORED_ROWS = 200;
 
 // Nasdaq screener — used ONLY for each ticker's sector/industry (what the
@@ -540,7 +540,6 @@ type ScanRowOut = {
   displayRvolEstimated: boolean;
   displayCountry: string | null;
   newsHot: boolean;
-  pillarsPassed: number;
   // List 2 (user, Dec 3, final rule): the stock is in Webull's Top
   // Gainers ranking (all prices) AND halal in ANY of Muslim Xchange,
   // Musaffa or Zoya — any one of the three is enough. Each source's
@@ -593,7 +592,6 @@ const scanRowOut = z.object({
   displayRvolEstimated: z.boolean(),
   displayCountry: z.string().nullable(),
   newsHot: z.boolean(),
-  pillarsPassed: z.number(),
   mxStatus: z.enum(["compliant", "not_compliant", "doubtful", "unknown"]),
   mxAt: z.string().nullable(),
   musaffaStatus: z.enum(["compliant", "not_compliant", "doubtful", "unknown"]),
@@ -631,7 +629,6 @@ type CleanRow = Omit<
   | "inHalalList"
   | "starred"
   | "nasdaqUrl"
-  | "pillarsPassed"
   | "mxStatus"
   | "mxAt"
   | "musaffaStatus"
@@ -716,24 +713,22 @@ async function fetchWebullRanking(rankType: WebullRankType, timeoutMs = 20_000):
   return rows;
 }
 
-// ---------- 5 Pillars enrichment ----------
+// ---------- Row enrichment ----------
 //
-// The user's 5 Pillars (Dec 2; float tightened to under 10M and the
-// RVOL basis changed on Dec 3 at his direction — "float under 10M
-// and RVOL 5x avg, no 50-day"): price $2.00-$20.00, gain +10% or more
-// (+2% pre-market), relative volume at least 5x Webull's OWN average
-// volume for the stock (today's volume ÷ that average — no 50-day
-// Nasdaq history anywhere), float under 10M shares, fresh headline
-// within 4 hours — on top of a halal rule: List 1's business-only
-// screen for List 1's 5 Pillars, or halal on MX / Musaffa / Zoya for
-// List 2's 5 Pillars (the 5 Pillars lives inside each list since
-// Dec 3, following that list's own rules).
+// Per-candidate enrichment supplies the DISPLAY metrics on each row
+// (average volume / RVOL basis, shares outstanding, headline). It
+// never gates list membership: since Dec 19 the website's lists have
+// no 5 Pillars filter at all (Shahid removed it) — List 1 is every
+// business-clean mover and List 2 is every mover halal in any one
+// source, at any price/gain/RVOL/float/news age.
 // Price/gain/volume come from the Webull ranking itself; the average
 // volume, shares outstanding and headline need one fetch per
 // candidate, so only $2-$20 names already passing the gain threshold
 // AND one of the two halal rules (business-clean, or List 2-halal in
 // the previous snapshot) are enriched (cap 30, Webull order), and
-// slow-changing values are cached in memory.
+// slow-changing values are cached in memory. The gain thresholds and
+// candidate cap below are enrichment-scoping only, kept from the
+// Dec 2/3 enrichment design.
 
 const PILLAR_GAIN_REGULAR = 10;
 const PILLAR_GAIN_PREMARKET = 2;
@@ -827,23 +822,9 @@ function pillarGainThreshold(rankType: string): number {
   return rankType === "preMarket" ? PILLAR_GAIN_PREMARKET : PILLAR_GAIN_REGULAR;
 }
 
-/** How many of the 5 Pillars a row passes. Unchecked values (null) fail
- * their pillar — a pillar is never passed on a guess. News freshness is
- * judged against the moment of reading, so an aging snapshot honestly
- * loses qualifiers as headlines pass the 4-hour mark. */
-export function countPillars(
-  p: { price: number; pctChange: number; rvol: number | null; sharesOut: number | null; newsAtMs: number | null },
-  gainMin: number,
-  nowMs: number,
-): number {
-  let n = 0;
-  if (p.price >= 2 && p.price <= 20) n++;
-  if (p.pctChange >= gainMin) n++;
-  if (p.rvol != null && p.rvol >= 5) n++;
-  if (p.sharesOut != null && p.sharesOut < 10_000_000) n++;
-  if (p.newsAtMs != null && p.newsAtMs <= nowMs + 5 * 60_000 && nowMs - p.newsAtMs <= 4 * 60 * 60_000) n++;
-  return n;
-}
+/* The 5 Pillars count (countPillars) was removed Dec 19 with the
+ * pillars filter itself: no list membership anywhere is gated on
+ * price / gain / RVOL / float / news age anymore. */
 
 // ---------- Webull quote metrics + live RVOL (10D) ----------
 //
@@ -2781,15 +2762,13 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
 //
 // Sector / industry come from the in-memory Nasdaq map when it is
 // warm, else from the previous snapshot's stored values — business
-// types don't change tick to tick. 5 Pillars enrichment (Webull's
-// own average volume, shares out, newest headline) is carried over
+// types don't change tick to tick. Row enrichment (Webull's own
+// average volume, shares out, newest headline) is carried over
 // per ticker from the previous snapshot: those inputs change slowly
 // and the full scan refreshes them — but RVOL is recomputed from
 // the FRESH volume against the stored Webull average volume, and
-// pillar pass/fail is re-judged at read time, so the screen and
-// the pillars genuinely re-run on every tick. A brand-new qualifier
-// with no enrichment yet shows unchecked pillars until the next full
-// scan — never passed on a guess.
+// the business screen is re-judged at read time, so the screen
+// genuinely re-runs on every tick.
 //
 // Guards: concurrent ticks share one in-flight fetch, and ticks are
 // floored apart so multiple open dashboards can never hammer Webull
@@ -3092,9 +3071,9 @@ async function loadSnapshotFromDb(db: Db): Promise<Snapshot> {
 /** Render the dashboard JSON from any snapshot — stored (D1) or
  * freshly built in memory by a live tick. Pure computation: no
  * network, no D1 access of any kind. */
-export const DASHBOARD_VERSION = "mts-2026-12-18.1";
+export const DASHBOARD_VERSION = "mts-2026-12-19.1";
 
-function buildDashboardFromSnapshot(snap: Snapshot) {
+export function buildDashboardFromSnapshot(snap: Snapshot) {
   // A manually picked session never overwrites the auto snapshot.
   if (snap.source === webullRankType(new Date())) lastGoodSnapshot = snap;
   const halalSet = new Set(snap.halalTickers);
@@ -3179,7 +3158,6 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
       displayRvolEstimated: dispRvol.estimated,
       displayCountry,
       newsHot: newsRating === "up" && news != null && nowMs - news.at.getTime() < 60 * 60_000 && news.at.getTime() <= nowMs + 5 * 60_000,
-      pillarsPassed: 0,
       mxStatus: sources.mxStatus,
       mxAt: sources.mxAt ? sources.mxAt.toISOString() : null,
       musaffaStatus: sources.musaffaStatus,
@@ -3190,27 +3168,15 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
       list2Verdict: l2.verdict,
       list2Reason: l2.reason,
     };
-    out.pillarsPassed = countPillars(
-      {
-        price: out.price,
-        pctChange: out.pctChange,
-        rvol: out.rvol,
-        sharesOut: out.sharesOut,
-        newsAtMs: news ? news.at.getTime() : null,
-      },
-      gainThreshold,
-      nowMs,
-    );
     return out;
   };
 
   const all = snap.rows.map(toOut);
   const clean = all.filter((r) => r.businessStatus === "clean");
-  // The 5 Pillars list: business-clean AND all five pillars passed,
-  // still in Webull's ranking order. (The pillar set itself includes
-  // the $2-$20 price pillar, so this list is price-bounded by its
-  // own rules even though List 1 no longer is.)
-  const pillarMovers = clean.filter((r) => r.pillarsPassed === 5);
+  // List membership (Dec 19, Shahid): NO 5 Pillars gating anywhere —
+  // List 1 is every business-clean mover, List 2 is every mover
+  // halal in any one source. Price / gain / RVOL / float / news age
+  // are display data only, never membership rules.
   // List 2 (Dec 3, final rule): the SAME Webull Top Gainers ranking
   // as List 1, in Webull's order, at EVERY price — List 2's $1-$20
   // rule was removed Dec 3 at the user's direction ("remove the
@@ -3229,7 +3195,6 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
   const list2Check = all.filter((r) => r.list2Verdict === "check");
   const list2Filtered = all.filter((r) => r.list2Verdict !== "halal");
   const list2FilteredCount = list2Filtered.length;
-  const list2PillarMovers = list2Main.filter((r) => r.pillarsPassed === 5);
   return {
     asOf: snap.asOf ? snap.asOf.toISOString() : null,
     scanAsOf: snap.scanAsOf ? snap.scanAsOf.toISOString() : null,
@@ -3248,8 +3213,6 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
     unknownCount: all.filter((r) => r.businessStatus === "unknown").length,
     cleanMovers: clean.slice(0, 30),
     gainThreshold,
-    pillarCount: pillarMovers.length,
-    pillarMovers: pillarMovers.slice(0, 30),
     // Main Webull list: haram-business names are pulled out into their
     // own filtered list below; clean + not-yet-verified stay, badged.
     marketGainers: all.filter((r) => r.businessStatus !== "haram").slice(0, 50),
@@ -3262,8 +3225,6 @@ function buildDashboardFromSnapshot(snap: Snapshot) {
     list2FilteredCount,
     list2Gainers: list2Main.slice(0, 50),
     list2Filtered: list2Filtered.slice(0, 50),
-    list2PillarCount: list2PillarMovers.length,
-    list2PillarMovers: list2PillarMovers.slice(0, 30),
     overrides: snap.overrides,
     halalCount: snap.halalTickers.length,
     halalTickers: snap.halalTickers,
@@ -3305,8 +3266,6 @@ const dashboardResponse = z.object({
   unknownCount: z.number(),
   cleanMovers: z.array(scanRowOut),
   gainThreshold: z.number(),
-  pillarCount: z.number(),
-  pillarMovers: z.array(scanRowOut),
   marketGainers: z.array(scanRowOut),
   haramFiltered: z.array(scanRowOut),
   list2PassCount: z.number(),
@@ -3315,8 +3274,6 @@ const dashboardResponse = z.object({
   list2FilteredCount: z.number(),
   list2Gainers: z.array(scanRowOut),
   list2Filtered: z.array(scanRowOut),
-  list2PillarCount: z.number(),
-  list2PillarMovers: z.array(scanRowOut),
   overrides: z.array(overrideOut),
   halalCount: z.number(),
   halalTickers: z.array(z.string()),
@@ -3327,17 +3284,16 @@ const dashboardResponse = z.object({
 });
 
 // Hot-path payload trim (Dec 18 speed pass): the ~1s liveTick
-// response used to serialize cleanMovers / pillarMovers /
-// list2PillarMovers — up to 90 extra rows, ~18% of the ~399KB
-// payload — that the website client never reads (verified by grep:
-// the names exist in client code only as fields of the shared
-// DashboardResponse type; no component or hook reads them, and the
-// rows they duplicated are already in `rows`). liveTick omits them;
-// the full getDashboard response keeps them unchanged.
+// response used to serialize cleanMovers — up to 30 extra rows the
+// website client never reads (verified by grep: the name exists in
+// client code only as a field of the shared DashboardResponse type;
+// no component or hook reads it, and the rows it duplicated are
+// already in `rows`). liveTick omits it; the full getDashboard
+// response keeps it unchanged. (The pillarMovers / list2PillarMovers
+// arrays this trim also dropped were removed from the dashboard
+// entirely on Dec 19 with the 5 Pillars filter.)
 const liveTickResponse = dashboardResponse.omit({
   cleanMovers: true,
-  pillarMovers: true,
-  list2PillarMovers: true,
 });
 
 type DashboardPayload = z.infer<typeof dashboardResponse>;
@@ -3346,8 +3302,6 @@ type LiveTickPayload = z.infer<typeof liveTickResponse>;
 function toLiveTickPayload(dash: DashboardPayload): LiveTickPayload {
   const {
     cleanMovers: _cleanMovers,
-    pillarMovers: _pillarMovers,
-    list2PillarMovers: _list2PillarMovers,
     ...rest
   } = dash;
   return rest;
@@ -4221,7 +4175,7 @@ export type ActionDef = {
 export const Actions: Record<string, ActionDef> = {
   getDashboard: ({
     description:
-      "Returns the dashboard instantly from the stored snapshot: Webull's full Top Gainers ranking screened three switchable ways — List 1 by the business-only halal rule with NO price limit (sub-$1 and $20+ names included), List 2 by the user's final rule: the same ranking at every price (no price limit), where a stock is halal when ANY of Muslim Xchange, Musaffa or Zoya calls it halal on its own public ticker page (any one of the three is enough; each row carries all three verdicts, which sources said halal, and the combined verdict — halal / not halal / not checked yet; a stock no source calls halal is in List 2's filtered-out with the per-source reasons, never shown as halal) — and the 5 Pillars list (business-clean names also passing price $2-$20, gain +10% / +2% pre-market, relative volume 5x Webull's own average volume, float under 10M shares, and a headline fresher than 4 hours). List 1 and List 2 each come with their filtered-out names with reasons. Freshness comes from the client's liveTick poll (a fresh Webull fetch every ~1 second while the page is open in a live session), backed by the every-minute scheduled full scan, so this read never waits on Webull; it only runs a scan itself when there is no snapshot yet or the snapshot is over 10 minutes old in an active session (a safety net if the schedule ever stalls).",
+      "Returns the dashboard instantly from the stored snapshot: Webull's full Top Gainers ranking screened two switchable ways — List 1 by the business-only halal rule with NO price limit (sub-$1 and $20+ names included), List 2 by the user's final rule: the same ranking at every price (no price limit), where a stock is halal when ANY of Muslim Xchange, Musaffa or Zoya calls it halal on its own public ticker page (any one of the three is enough; each row carries all three verdicts, which sources said halal, and the combined verdict — halal / not halal / not checked yet; a stock no source calls halal is in List 2's filtered-out with the per-source reasons, never shown as halal). No other membership filter: price, gain, RVOL, float and news age are display data only (the 5 Pillars filter was removed Dec 19). List 1 and List 2 each come with their filtered-out names with reasons. Freshness comes from the client's liveTick poll (a fresh Webull fetch every ~1 second while the page is open in a live session), backed by the every-minute scheduled full scan, so this read never waits on Webull; it only runs a scan itself when there is no snapshot yet or the snapshot is over 10 minutes old in an active session (a safety net if the schedule ever stalls).",
     request: z.object({
       session: z.enum(["preMarket", "1d", "afterMarket"]).optional(),
     }),
@@ -4264,13 +4218,13 @@ export const Actions: Record<string, ActionDef> = {
 
   liveTick: ({
     description:
-      "The Webull-like live update: re-fetches Webull's Top Gainers ranking right now (fast path — ranking only, business screen re-run from the cached Nasdaq business map, 5 Pillars enrichment carried over with RVOL recomputed from the fresh volume) and returns the full dashboard built IN MEMORY from that fresh ranking — NO D1 write on a tick (since Dec 4: the old tick rewrote the whole snapshot in D1 every second and burned through D1's free daily row-write limit, freezing the feed; only the scheduled full scan writes now). No price filter — neither List 1 nor List 2 has a price rule. The client polls this every ~1 second while the page is open during a live session (Mon-Fri 4:00 AM-8:00 PM ET); outside that window it just returns the stored dashboard. If Webull doesn't answer, the last good snapshot is returned with its real asOf so the page shows the delay honestly instead of blanking.",
+      "The Webull-like live update: re-fetches Webull's Top Gainers ranking right now (fast path — ranking only, business screen re-run from the cached Nasdaq business map, row enrichment carried over with RVOL recomputed from the fresh volume) and returns the full dashboard built IN MEMORY from that fresh ranking — NO D1 write on a tick (since Dec 4: the old tick rewrote the whole snapshot in D1 every second and burned through D1's free daily row-write limit, freezing the feed; only the scheduled full scan writes now). No price filter — neither List 1 nor List 2 has a price rule. The client polls this every ~1 second while the page is open during a live session (Mon-Fri 4:00 AM-8:00 PM ET); outside that window it just returns the stored dashboard. If Webull doesn't answer, the last good snapshot is returned with its real asOf so the page shows the delay honestly instead of blanking.",
     request: z.object({
       session: z.enum(["preMarket", "1d", "afterMarket"]).optional(),
     }),
-    // Trimmed hot-path schema: no cleanMovers / pillarMovers /
-    // list2PillarMovers (see liveTickResponse above). getDashboard
-    // keeps the full dashboardResponse.
+    // Trimmed hot-path schema: no cleanMovers (see
+    // liveTickResponse above). getDashboard keeps the full
+    // dashboardResponse.
     response: liveTickResponse,
     async handler(ctx, args): Promise<z.infer<typeof liveTickResponse>> {
       // A manually picked session is served live even outside the
