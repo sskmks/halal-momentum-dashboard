@@ -9,7 +9,9 @@ import assert from "node:assert/strict";
 import {
   ASSISTANT_MODEL,
   ASSISTANT_SYSTEM_PROMPT,
+  ASSISTANT_SYSTEM_PROMPT_FREE,
   MTS_INFO_SHEET,
+  MTS_INFO_SHEET_FREE,
   REFUSAL_MARKER,
   buildMessages,
   classifyQuestion,
@@ -17,7 +19,9 @@ import {
   finalizeModelReply,
   greetingInstruction,
   hasPriorAssistantMessage,
+  infoSheet,
   stripLeadingGreeting,
+  systemPrompt,
 } from "../build-test/assistant.mjs";
 
 test("info sheet carries the current pricing and trial facts", () => {
@@ -113,6 +117,54 @@ test("price answers must always include the free trial, in full form", () => {
     ASSISTANT_SYSTEM_PROMPT,
     /free for the first 3 days with code MTSFREE or MTS99, then\s+\$5\.99\/month/,
   );
+});
+
+test("free mode: sheet and prompt say free-with-sign-in, never the paid claims", () => {
+  // The free wording is present, in the approved form…
+  assert.match(MTS_INFO_SHEET_FREE, /MTS is FREE right now/);
+  assert.match(
+    MTS_INFO_SHEET_FREE,
+    /create a\s+free account and sign in; no card, no payment/,
+  );
+  assert.match(ASSISTANT_SYSTEM_PROMPT_FREE, /PRICE RULE — MTS is FREE right now/);
+  // …and NO paid claim survives anywhere in free mode: no price, no
+  // trial, no codes, no card collection.
+  for (const text of [MTS_INFO_SHEET_FREE, ASSISTANT_SYSTEM_PROMPT_FREE]) {
+    assert.doesNotMatch(text, /\$5\.99/);
+    assert.doesNotMatch(text, /MTSFREE/);
+    assert.doesNotMatch(text, /MTS99/);
+    assert.doesNotMatch(text, /3-day trial|3 free days/i);
+    assert.doesNotMatch(text, /card is collected/i);
+    assert.doesNotMatch(text, /subscribe to\s+unlock/i);
+  }
+  // The non-pricing facts are unchanged in free mode.
+  assert.match(MTS_INFO_SHEET_FREE, /not financial\s+advice, and not a fatwa/);
+  for (const word of ["pork", "alcohol", "gambling", "riba", "tobacco", "cannabis", "weapons"]) {
+    assert.match(MTS_INFO_SHEET_FREE.toLowerCase(), new RegExp(word));
+  }
+  // The source-name ban holds in free mode too.
+  for (const re of [/musaffa/i, /zoya/i, /muslim xchange/i, /\bMX\b/]) {
+    assert.doesNotMatch(MTS_INFO_SHEET_FREE, re);
+    assert.doesNotMatch(ASSISTANT_SYSTEM_PROMPT_FREE, re);
+  }
+});
+
+test("mode selectors: free flag swaps sheet/prompt, default stays paid", () => {
+  assert.equal(infoSheet(false), MTS_INFO_SHEET);
+  assert.equal(infoSheet(true), MTS_INFO_SHEET_FREE);
+  assert.equal(systemPrompt(false), ASSISTANT_SYSTEM_PROMPT);
+  assert.equal(systemPrompt(true), ASSISTANT_SYSTEM_PROMPT_FREE);
+  const paidMsgs = buildMessages("How much does MTS cost?", []);
+  assert.match(paidMsgs[0].content, /\$5\.99\/month/);
+  const freeMsgs = buildMessages("How much does MTS cost?", [], true);
+  assert.match(freeMsgs[0].content, /MTS is free right now — create a free account and sign in; no card,\s+no payment/);
+  assert.doesNotMatch(freeMsgs[0].content, /\$5\.99|MTSFREE|MTS99/);
+});
+
+test("no '5 Pillars' anywhere in assistant answers (website dropped it Dec 19)", () => {
+  for (const text of [MTS_INFO_SHEET, MTS_INFO_SHEET_FREE, ASSISTANT_SYSTEM_PROMPT, ASSISTANT_SYSTEM_PROMPT_FREE]) {
+    assert.doesNotMatch(text, /pillars/i);
+  }
 });
 
 test("prompt forbids opening an answered reply with the refusal marker", () => {
