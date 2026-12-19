@@ -50,6 +50,15 @@ function fmtEt(iso: string | null | undefined): string {
     timeZone: "America/New_York", weekday: "short", hour: "numeric", minute: "2-digit",
   }).format(new Date(iso)) + " ET";
 }
+const ET_WEEKDAY = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "long" });
+/* Honest closed-market freshness: the stored snapshot's own day, e.g.
+   "Friday's close" — never a counting age while the market is shut. */
+function closeDayLabel(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${ET_WEEKDAY.format(d)}'s close`;
+}
 const ET_CLOCK = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric",
   hour: "numeric", minute: "2-digit", second: "2-digit",
@@ -201,6 +210,7 @@ const HeaderClock = memo(function HeaderClock({ asOf, live, backedOff, marketOpe
   const asOfMs = asOf ? new Date(asOf).getTime() : null;
   const ageSec = asOfMs != null ? Math.max(0, Math.round((nowMs - asOfMs) / 1000)) : null;
   const stale = live && ageSec != null && ageSec > 5;
+  const closeDay = live ? null : closeDayLabel(asOf);
   return (
     <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
       <span className="relative flex h-2.5 w-2.5" aria-hidden>
@@ -217,11 +227,13 @@ const HeaderClock = memo(function HeaderClock({ asOf, live, backedOff, marketOpe
         {ET_CLOCK.format(new Date(nowMs))} ET
       </span>
       <span className="num text-xs text-[var(--dim)]">
-        {stale
-          ? `· Last update ${ageSec ?? "—"}s ago — reconnecting…`
-          : ageSec != null
-            ? `· Last update ${ageSec}s ago${backedOff ? " · slowed — rate-limited" : ""}`
-            : `· Updated ${fmtEt(asOf)}`}
+        {!live
+          ? (closeDay ? `· ${closeDay}` : `· Updated ${fmtEt(asOf)}`)
+          : stale
+            ? `· Last update ${ageSec ?? "—"}s ago — reconnecting…`
+            : ageSec != null
+              ? `· Last update ${ageSec}s ago${backedOff ? " · slowed — rate-limited" : ""}`
+              : `· Updated ${fmtEt(asOf)}`}
       </span>
     </div>
   );
@@ -832,9 +844,9 @@ export function App() {
 
   const stats: { group: CardGroup; label: string; value: number; sub: string; color: string; glow: string; icon: ReactNode }[] = [
     { group: "all", label: "Top Gainers", value: rows.length || data?.gainersCount || 0, sub: "all prices", color: "var(--text)", glow: "rgba(147,161,175,0.5)", icon: <Layers size={13} aria-hidden /> },
-    { group: "main", label: isList2 ? "Halal" : "Business clean", value: mainList.length, sub: isList2 ? "MX, Musaffa or Zoya" : "passed the screen", color: isList2 ? "var(--accent)" : "#f7b955", glow: "rgba(0,214,150,0.65)", icon: <ShieldCheck size={13} aria-hidden /> },
-    { group: "check", label: "To check", value: groupRows(rows, listMode, "check").length, sub: "not verified yet", color: "var(--warn)", glow: "rgba(247,185,85,0.6)", icon: <CircleHelp size={13} aria-hidden /> },
-    { group: "filtered", label: "Filtered out", value: filteredList.length, sub: isList2 ? "not halal · checking" : "haram · checking", color: "var(--loss)", glow: "rgba(255,99,99,0.55)", icon: <ShieldX size={13} aria-hidden /> },
+    { group: "main", label: isList2 ? "Halal" : "Business clean", value: mainList.length, sub: isList2 ? "MX · Musaffa · Zoya" : "passed screen", color: isList2 ? "var(--accent)" : "#f7b955", glow: "rgba(0,214,150,0.65)", icon: <ShieldCheck size={13} aria-hidden /> },
+    { group: "check", label: "To check", value: groupRows(rows, listMode, "check").length, sub: "not verified", color: "var(--warn)", glow: "rgba(247,185,85,0.6)", icon: <CircleHelp size={13} aria-hidden /> },
+    { group: "filtered", label: "Filtered out", value: filteredList.length, sub: isList2 ? "not halal" : "haram", color: "var(--loss)", glow: "rgba(255,99,99,0.55)", icon: <ShieldX size={13} aria-hidden /> },
   ];
 
   const detailNode = selected ? (
@@ -933,7 +945,7 @@ export function App() {
     <div className={`relative min-h-screen text-[var(--text)]${isLaptop ? " view-laptop" : ""}${isLaptop && selected ? " view-laptop-detail" : ""}`}>
       <div className="scene" aria-hidden />
       <div className="safe-area-top" aria-hidden />
-      <main className={`relative mx-auto w-full pb-12 ${isLaptop ? "max-w-[1600px] px-6" : "max-w-2xl px-3"}`}>
+      <main className={`relative mx-auto w-full ${isLaptop ? "max-w-[1600px] px-6 pb-12" : "max-w-2xl px-3 pb-28"}`}>
         <header className="pt-4">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
@@ -1036,9 +1048,9 @@ export function App() {
                     boxShadow: `inset 0 0 0 1.5px ${s.color}, inset 0 1px 0 rgba(255,255,255,0.08), inset 0 -10px 18px rgba(0,0,0,0.28), 0 8px 20px rgba(0,0,0,0.4)`,
                   } : {}),
                 } as CSSProperties}>
-                <p className="flex items-center gap-1 truncate text-[10px] font-bold uppercase tracking-wider" style={{ color: s.color }}>{s.icon} {s.label}</p>
+                <p className="flex items-center gap-1 text-[10px] font-bold uppercase leading-tight tracking-wider" style={{ color: s.color }}>{s.icon} {s.label}</p>
                 <p className="num mt-1 text-[20px] font-bold leading-none" style={{ color: s.color }}>{s.value.toLocaleString()}</p>
-                <p className="mt-1 truncate text-[10px] text-[var(--dim2)]">{s.sub}</p>
+                <p className="mt-1 text-[10px] leading-tight text-[var(--dim2)]">{s.sub}</p>
               </button>
             );
           })}
