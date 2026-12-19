@@ -112,6 +112,7 @@ function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const loggedIn = Boolean(me.user);
+  const isFreeCode = code.trim().toUpperCase() === "MTSFREE";
 
   const checkout = async (trialCode: string) => {
     const { url } = await req<{ url: string }>("/api/billing/checkout", trialCode ? { code: trialCode } : {});
@@ -147,7 +148,7 @@ function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
             $9.99<span className="text-base font-semibold text-[var(--dim)]">/month</span>
           </div>
           <div className="mt-2 text-sm font-semibold text-[var(--accent)]">
-            Trial code: $0.99 for 3 days, then $9.99/month
+            Code MTSFREE: free for 3 days · Trial code: $0.99 for 3 days, then $9.99/month
           </div>
           <div className="mt-1 text-xs text-[var(--dim)]">Cancel anytime.</div>
         </div>
@@ -169,12 +170,14 @@ function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
           disabled={busy}
           className="mt-5 w-full rounded-xl bg-[var(--accent)] px-4 py-3.5 text-base font-black text-black disabled:opacity-60"
         >
-          {busy ? "Opening secure checkout…" : code.trim() ? "Start 3 days for $0.99" : "Subscribe — $9.99/month"}
+          {busy ? "Opening secure checkout…" : isFreeCode ? "Start 3 days free" : code.trim() ? "Start 3 days for $0.99" : "Subscribe — $9.99/month"}
         </button>
         <div className="mt-2 text-center text-xs text-[var(--dim)]">
-          {code.trim()
-            ? "$0.99 today, then $9.99/month after 3 days unless you cancel."
-            : "$9.99 today, then $9.99/month. Cancel anytime."}
+          {isFreeCode
+            ? "$0 today, then $9.99/month after 3 days unless you cancel."
+            : code.trim()
+              ? "$0.99 today, then $9.99/month after 3 days unless you cancel."
+              : "$9.99 today, then $9.99/month. Cancel anytime."}
         </div>
 
         {!loggedIn && (
