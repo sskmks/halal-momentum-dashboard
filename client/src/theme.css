@@ -462,12 +462,12 @@ body {
 .mts-row { display: flex; align-items: stretch; }
 .mts-row-main {
   flex: 1; min-width: 0; display: grid; align-items: center; gap: 6px;
-  grid-template-columns: 24px minmax(0, 1fr) 72px 42px 48px;
+  grid-template-columns: 24px minmax(0, 1fr) 88px 42px 48px;
   padding: 8px 4px 8px 10px; text-align: left; min-height: 52px;
 }
 .mts-head {
   display: grid; align-items: center; gap: 6px;
-  grid-template-columns: 24px minmax(0, 1fr) 72px 42px 48px;
+  grid-template-columns: 24px minmax(0, 1fr) 88px 42px 48px;
   padding: 8px 4px 8px 10px; margin-right: 26px;
   border-bottom: 1px solid var(--border); background: rgba(26,32,41,0.5);
   font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.12em; color: var(--dim2);
@@ -483,8 +483,8 @@ body {
 /* Price over % in the 72px column via order trick: price and pct are
    separate grid cells on laptop; on phone they share via grid areas. */
 @media (max-width: 640px) {
-  .mts-row-main { grid-template-columns: 22px minmax(0, 1fr) 68px 40px 46px; gap: 5px; padding-left: 8px; }
-  .mts-head { grid-template-columns: 22px minmax(0, 1fr) 68px 40px 46px; gap: 5px; padding-left: 8px; }
+  .mts-row-main { grid-template-columns: 22px minmax(0, 1fr) 88px 40px 46px; gap: 5px; padding-left: 8px; }
+  .mts-head { grid-template-columns: 22px minmax(0, 1fr) 88px 40px 46px; gap: 5px; padding-left: 8px; }
   .fire-emoji { font-size: 17px; }
 }
 /* Laptop: full-width multi-column rows, company name shown */
