@@ -3246,6 +3246,60 @@ export function buildDashboardFromSnapshot(snap: Snapshot) {
   };
 }
 
+// ---------- sign-in screen preview ----------
+//
+// Public teaser for signed-out visitors (POST /api/preview, routed
+// in index.ts BEFORE the paywall gate like askMts): ONLY the top 5
+// rows of the halal view (list2Gainers — the same Webull order the
+// dashboard opens to), reduced to the five fields a dashboard row
+// shows (ticker, country, status label, price, % change). Never the
+// full list, never any user data. Same stored snapshot the dashboard
+// serves, so on weekends it shows Friday's close like the dashboard.
+export type SigninPreviewLabel = "halal" | "clean" | "haram" | "unknown";
+export interface SigninPreviewRow {
+  ticker: string;
+  country: string | null;
+  label: SigninPreviewLabel;
+  price: number;
+  pctChange: number;
+}
+export interface SigninPreview {
+  rows: SigninPreviewRow[];
+  marketOpen: boolean;
+  live: boolean;
+  asOf: string | null;
+}
+
+// Same priority as the client's statusLabelKind (client/src/groups.ts):
+// halal verdict first, then the business screen.
+function previewLabel(r: { list2Verdict: string; businessStatus: string }): SigninPreviewLabel {
+  if (r.list2Verdict === "halal") return "halal";
+  if (r.businessStatus === "clean") return "clean";
+  if (r.businessStatus === "haram") return "haram";
+  return "unknown";
+}
+
+export function previewRowsFromDashboard(dash: ReturnType<typeof buildDashboardFromSnapshot>): SigninPreview {
+  return {
+    rows: dash.list2Gainers.slice(0, 5).map((r) => ({
+      ticker: r.ticker,
+      country: r.displayCountry ?? null,
+      label: previewLabel(r),
+      price: r.price,
+      pctChange: r.pctChange,
+    })),
+    marketOpen: dash.marketOpen,
+    live: dash.live,
+    asOf: dash.asOf,
+  };
+}
+
+export async function getSigninPreview(db: Db): Promise<SigninPreview> {
+  await ensureCachesLoaded(db).catch(() => undefined);
+  const snap = await loadSnapshotShared(db);
+  return previewRowsFromDashboard(buildDashboardFromSnapshot(snap));
+}
+
 async function readDashboard(ctx: Ctx) {
   await ensureCachesLoaded(ctx.db).catch(() => undefined);
   const snap = await loadSnapshotShared(ctx.db);
