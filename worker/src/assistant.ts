@@ -23,8 +23,19 @@
 // reply. buildMessages() instructs the model accordingly per turn,
 // and finalizeModelReply() strips a leading greeting from non-first
 // replies as a safety net.
+//
+// Pricing rule (Dec 19, Shahid): while FREE_WITH_ACCOUNT mode is on
+// (billing.ts freeWithAccount(env)), MTS is free with sign-in — no
+// card, no payment. The price/account sections of the info sheet and
+// the prompt's PRICE RULE are therefore built per mode by
+// infoSheet() / systemPrompt(): free mode swaps in the free wording
+// and drops every $5.99 / trial / MTSFREE / MTS99 claim, and flipping
+// the var off restores the paid wording automatically. The default
+// exports (MTS_INFO_SHEET, ASSISTANT_SYSTEM_PROMPT) remain the PAID
+// versions, exactly as before.
 
 import type { Env } from "./server";
+import { freeWithAccount } from "./billing";
 
 export const ASSISTANT_MODEL = "@cf/meta/llama-3.2-3b-instruct";
 export const MAX_QUESTION_CHARS = 500;
@@ -33,7 +44,10 @@ export const REFUSAL_MARKER = "I can't help with that";
 // The ONLY facts the helper may use. Written from the site's real
 // rules (see RUNBOOK.md). Never name the halal checking sources here:
 // marketing/answers say "independent halal screening sources" only.
-export const MTS_INFO_SHEET = `
+// The sheet is assembled from a shared head plus a price/accounts
+// tail that depends on the mode: MTS_INFO_SHEET (paid) is the
+// default export; infoSheet(true) returns the free-mode sheet.
+const INFO_SHEET_HEAD = `
 WHAT MTS IS
 - MTS (halalmts.com) is a live halal momentum stock screener. It shows
   the Top Gainers stock list, checked first for halal cleanliness, so a
@@ -71,6 +85,9 @@ WHAT EACH ROW SHOWS
 - Sessions: visitors can switch between Pre-market, Today and After
   hours views, or leave it on Auto.
 
+`.trim();
+
+const PRICE_AND_ACCOUNTS_PAID = `
 PRICE AND FREE TRIAL
 - MTS is free for the first 3 days with code MTSFREE or MTS99, then
   $5.99/month. ALWAYS give the price in exactly this full form when
@@ -91,7 +108,49 @@ ACCOUNTS
   payments are handled securely by the payment provider at checkout.
 `.trim();
 
-export const ASSISTANT_SYSTEM_PROMPT = `
+// Free-with-account mode (FREE_WITH_ACCOUNT=1): no price, no trial,
+// no codes, no card — sign-in only. This tail replaces the paid one
+// wholesale so no paid claim can leak into a free-mode answer.
+const PRICE_AND_ACCOUNTS_FREE = `
+PRICE — FREE RIGHT NOW
+- MTS is FREE right now. There is no charge and no subscription:
+  just create a free account and sign in to unlock the live lists.
+  No card is asked for and no payment is taken.
+- If a visitor asks about price, cost, plans, subscribing or trying
+  MTS, ALWAYS answer in this form: MTS is free right now — create a
+  free account and sign in; no card, no payment.
+
+ACCOUNTS
+- Register with an email and a password you choose, then sign in to
+  unlock the live lists. Access is free right now — no subscription
+  is needed.
+- The site owner never sees or asks for your password or card
+  details.
+`.trim();
+
+export const MTS_INFO_SHEET = `${INFO_SHEET_HEAD}\n\n${PRICE_AND_ACCOUNTS_PAID}`;
+export const MTS_INFO_SHEET_FREE = `${INFO_SHEET_HEAD}\n\n${PRICE_AND_ACCOUNTS_FREE}`;
+
+export function infoSheet(freeMode: boolean): string {
+  return freeMode ? MTS_INFO_SHEET_FREE : MTS_INFO_SHEET;
+}
+
+const PRICE_RULE_PAID = `
+PRICE RULE — whenever the visitor asks about price, cost, plans or
+trying MTS, ALWAYS include the free trial in your answer, in this
+form: "free for the first 3 days with code MTSFREE or MTS99, then
+$5.99/month". Never mention the price without the free trial.
+`.trim();
+
+const PRICE_RULE_FREE = `
+PRICE RULE — MTS is FREE right now. Whenever the visitor asks about
+price, cost, plans, subscribing or trying MTS, answer in this form:
+"MTS is free right now — create a free account and sign in; no card,
+no payment." Never mention any price, trial, code or card.
+`.trim();
+
+export function systemPrompt(freeMode: boolean): string {
+  return `
 You are the MTS website helper — a respectful Muslim assistant for
 halalmts.com. Speak with polite Islamic etiquette: be warm, honest
 and brief. No slang. Keep answers short (1–4 sentences unless a
@@ -107,10 +166,7 @@ GROUNDING RULE — you may ONLY use facts from the MTS INFO SHEET below.
 Never invent features, prices, numbers, stock names, or results. If
 the answer is not in the info sheet, do not guess.
 
-PRICE RULE — whenever the visitor asks about price, cost, plans or
-trying MTS, ALWAYS include the free trial in your answer, in this
-form: "free for the first 3 days with code MTSFREE or MTS99, then
-$5.99/month". Never mention the price without the free trial.
+${freeMode ? PRICE_RULE_FREE : PRICE_RULE_PAID}
 
 ANSWERED REPLIES — when you CAN answer from the info sheet, answer
 directly. NEVER begin an answered reply with "${REFUSAL_MARKER}", and
@@ -136,8 +192,12 @@ haram / check) and that the visitor can look the ticker up in the
 lists on this site.
 
 MTS INFO SHEET:
-${MTS_INFO_SHEET}
+${infoSheet(freeMode)}
 `.trim();
+}
+
+export const ASSISTANT_SYSTEM_PROMPT = systemPrompt(false);
+export const ASSISTANT_SYSTEM_PROMPT_FREE = systemPrompt(true);
 
 export type RefusalCategory = "advice" | "fatwa" | "sensitive" | "ruling";
 
@@ -322,7 +382,7 @@ export function finalizeModelReply(
   return { answer: (greeting + rest).slice(0, 1500), status: "answered" };
 }
 
-export function buildMessages(question: string, history: ChatHistoryMessage[] = []) {
+export function buildMessages(question: string, history: ChatHistoryMessage[] = [], freeMode = false) {
   const cleanHistory = history
     .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
     .slice(-6)
@@ -331,7 +391,7 @@ export function buildMessages(question: string, history: ChatHistoryMessage[] = 
   return [
     {
       role: "system",
-      content: `${ASSISTANT_SYSTEM_PROMPT}\n\n${greetingInstruction(isFirstReply)}`,
+      content: `${systemPrompt(freeMode)}\n\n${greetingInstruction(isFirstReply)}`,
     },
     ...cleanHistory,
     { role: "user", content: question },
@@ -383,6 +443,9 @@ export async function answerQuestion(
   ip = "unknown",
 ): Promise<AssistantReply> {
   const q = question.trim().slice(0, MAX_QUESTION_CHARS);
+  // Free-with-account mode (FREE_WITH_ACCOUNT=1): pricing answers
+  // must say free-with-sign-in, never the paid trial/price claims.
+  const freeMode = freeWithAccount(env);
   // "Assalamu alaikum" only in the first reply of the conversation:
   // no prior assistant message in the history the client sent.
   const isFirstReply = !hasPriorAssistantMessage(history);
@@ -408,7 +471,9 @@ export async function answerQuestion(
     const reply: AssistantReply = {
       answer:
         greetingPrefix +
-        "The helper is not available right now. For MTS basics: it is a live halal momentum screener, $5.99/month, and codes MTSFREE and MTS99 give a free 3-day trial. Screening tool only — not financial advice.",
+        (freeMode
+          ? "The helper is not available right now. For MTS basics: it is a live halal momentum screener, and MTS is free right now — create a free account and sign in; no card, no payment. Screening tool only — not financial advice."
+          : "The helper is not available right now. For MTS basics: it is a live halal momentum screener, $5.99/month, and codes MTSFREE and MTS99 give a free 3-day trial. Screening tool only — not financial advice."),
       status: "refused",
     };
     await logExchange(env, q, reply);
@@ -417,7 +482,7 @@ export async function answerQuestion(
 
   try {
     const out = (await env.AI.run(ASSISTANT_MODEL, {
-      messages: buildMessages(q, history),
+      messages: buildMessages(q, history, freeMode),
       max_tokens: 320,
       temperature: 0.2,
     })) as { response?: string };
@@ -431,7 +496,9 @@ export async function answerQuestion(
     const reply: AssistantReply = {
       answer:
         greetingPrefix +
-        "I could not answer just now — please try again in a moment. For MTS basics: it is a live halal momentum screener, $5.99/month, and codes MTSFREE and MTS99 give a free 3-day trial.",
+        (freeMode
+          ? "I could not answer just now — please try again in a moment. For MTS basics: it is a live halal momentum screener, and MTS is free right now — create a free account and sign in; no card, no payment."
+          : "I could not answer just now — please try again in a moment. For MTS basics: it is a live halal momentum screener, $5.99/month, and codes MTSFREE and MTS99 give a free 3-day trial."),
       status: "refused",
     };
     await logExchange(env, q, reply);
