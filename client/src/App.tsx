@@ -8,6 +8,7 @@ import {
 import { api, type ApiResponse } from "./api";
 import { ChartPanel } from "./ChartPanel";
 import { groupRows, statusLabelKind, type CardGroup } from "./groups";
+import { SocialLinks } from "./SocialLinks";
 import type { ScanRow, SessionKind, SheetTick } from "./types";
 
 type Dash = ApiResponse<typeof api, "getDashboard">;
@@ -936,6 +937,7 @@ export function App() {
                 <img src="/logo-96.png" alt="" width={34} height={34} className="rounded-[9px]" aria-hidden /> MTS
               </h1>
               <HeaderClock asOf={data?.asOf ?? null} live={!!data?.live} backedOff={!!data?.liveBackedOff} marketOpen={!!data?.marketOpen} />
+              <SocialLinks className="mt-1.5" />
             </div>
             <div className="flex shrink-0 flex-col items-end gap-2">
               <button type="button" aria-label="Refresh scan now" onClick={() => refresh.mutate()}
@@ -1046,6 +1048,10 @@ export function App() {
         ) : (
           listSection
         )}
+
+        <footer className="mt-8 flex items-center justify-center border-t border-white/5 pt-4">
+          <SocialLinks />
+        </footer>
       </main>
       {!isLaptop && detailNode}
     </div>
