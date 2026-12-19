@@ -37,7 +37,7 @@
 // authority on the window.
 
 import { Actions, ctxFor, getDb, setHalalMaxPerScan, setScanEnrichDeadlineMs, type Env } from "./server";
-import { currentUser, handleBilling, isEntitled, paywallEnforced } from "./billing";
+import { currentUser, entitledNow, freeWithAccount, handleBilling, paywallEnforced } from "./billing";
 import { answerQuestion, MAX_QUESTION_CHARS } from "./assistant";
 
 const MUTATIONS = new Set([
@@ -181,10 +181,12 @@ export default {
       // Subscription paywall: when enforced, every data action needs
       // an entitled account (owner free forever). Entitlement is
       // cached per isolate for 60s, so the 1s tick stays fast.
-      if (paywallEnforced(env)) {
+      // Free-with-account mode (FREE_WITH_ACCOUNT=1): an account is
+      // still required, but any signed-in user is entitled.
+      if (paywallEnforced(env) || freeWithAccount(env)) {
         const user = await currentUser(env, request);
-        if (!isEntitled(user)) {
-          return json({ error: "subscription_required" }, 402);
+        if (!entitledNow(env, user)) {
+          return json({ error: freeWithAccount(env) ? "login_required" : "subscription_required" }, 402);
         }
       }
       if (MUTATIONS.has(name) && env.API_TOKEN) {
