@@ -6,8 +6,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   aggregateCandles,
+  buildDashboardFromSnapshot,
   classifyBusiness,
-  countPillars,
   historyBaseStamps,
   list2VerdictFor,
   mergeBaseCandlesInto,
@@ -93,21 +93,50 @@ test("business-only screen: user override beats the automatic verdict both ways"
   );
 });
 
-test("5 Pillars: all five must pass; unchecked values fail, never pass", () => {
-  const now = Date.now();
-  const base = { price: 5, pctChange: 25, rvol: 8, sharesOut: 5_000_000, newsAtMs: now - 60 * 60_000 };
-  assert.equal(countPillars(base, 10, now), 5);
-  // Each single failure drops it below 5.
-  assert.equal(countPillars({ ...base, price: 25 }, 10, now), 4); // price $2-$20
-  assert.equal(countPillars({ ...base, pctChange: 5 }, 10, now), 4); // gain 10%+
-  assert.equal(countPillars({ ...base, rvol: 4.9 }, 10, now), 4); // RVOL 5x
-  assert.equal(countPillars({ ...base, sharesOut: 10_000_000 }, 10, now), 4); // float < 10M
-  assert.equal(countPillars({ ...base, newsAtMs: now - 5 * 60 * 60_000 }, 10, now), 4); // headline < 4h
-  // Unchecked (null) pillars fail — never passed on a guess.
-  assert.equal(countPillars({ ...base, rvol: null, sharesOut: null, newsAtMs: null }, 10, now), 2);
-  // Pre-market gain threshold is 2%.
-  assert.equal(countPillars({ ...base, pctChange: 3 }, 2, now), 5);
-  assert.equal(countPillars({ ...base, pctChange: 1.5 }, 2, now), 4);
+test("list membership (Dec 19): NO 5 Pillars gating — clean = business screen only, halal = any one source", () => {
+  // Every row below FAILS the old pillars on price / gain / RVOL /
+  // float / news — under the removed filter none of them could show.
+  // Under the current rule they are members on their halal rule alone.
+  const row = (over) => ({
+    ticker: "XXXX", name: "Some Co", price: 55, change: 0.8, pctChange: 1.5,
+    volume: 10_000, marketCap: 900_000_000, nasdaqPath: "/market-activity/stocks/xxxx",
+    sector: "", industry: "", businessStatus: "unknown", businessReason: "",
+    avgVol: null, rvol: 0.5, sharesOut: 500_000_000,
+    newsTitle: null, newsUrl: null, newsAt: null,
+    mxStatus: "unknown", mxAt: null, musaffaStatus: "unknown", musaffaAt: null,
+    zoyaStatus: "unknown", zoyaAt: null,
+    ...over,
+  });
+  const snap = {
+    asOf: new Date(), scanAsOf: new Date(), totalInRange: 0, gainersCount: 3,
+    source: "1d", halalTickers: [], starredTickers: [], overrides: [],
+    rows: [
+      // Business-clean, but $55, +1.5%, RVOL 0.5x, 500M float, no news.
+      row({ ticker: "CLNA", name: "Clean Tech Co", sector: "Technology", industry: "Computer Manufacturing", businessStatus: "clean" }),
+      // Haram business (bank) BUT Zoya-halal, $0.50, +0.5%, no news:
+      // List 2 membership ignores the business screen and the pillars.
+      row({ ticker: "HLAL", name: "Some Bank", sector: "Finance", industry: "Major Banks", businessStatus: "haram", price: 0.5, pctChange: 0.5, zoyaStatus: "compliant", zoyaAt: new Date() }),
+      // Haram business and no halal verdict anywhere: in NEITHER list.
+      row({ ticker: "HRMB", name: "Other Bank", sector: "Finance", industry: "Major Banks", businessStatus: "haram" }),
+    ],
+  };
+  const dash = buildDashboardFromSnapshot(snap);
+  const cleanTickers = dash.cleanMovers.map((r) => r.ticker);
+  const halalTickers = dash.list2Gainers.map((r) => r.ticker);
+  assert.ok(cleanTickers.includes("CLNA"), "clean list includes a name failing every old pillar");
+  assert.ok(!cleanTickers.includes("HLAL") && !cleanTickers.includes("HRMB"));
+  assert.ok(halalTickers.includes("HLAL"), "halal list includes a name failing every old pillar");
+  assert.ok(!halalTickers.includes("CLNA") && !halalTickers.includes("HRMB"));
+  assert.equal(dash.cleanCount, 1);
+  assert.equal(dash.list2PassCount, 1);
+  // The pillars payload is gone entirely — no counts, no lists, no per-row count.
+  assert.ok(!("pillarCount" in dash) && !("pillarMovers" in dash));
+  assert.ok(!("list2PillarCount" in dash) && !("list2PillarMovers" in dash));
+  assert.ok(dash.rows.every((r) => !("pillarsPassed" in r)));
+  // Display data still rides on the rows, ungated.
+  const clna = dash.rows.find((r) => r.ticker === "CLNA");
+  assert.equal(clna?.price, 55);
+  assert.equal(clna?.pctChange, 1.5);
 });
 
 test("List 2: halal when ANY ONE of MX / Musaffa / Zoya says halal; unchecked is never halal", () => {
