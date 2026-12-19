@@ -1,13 +1,16 @@
 // Accounts + Stripe subscription paywall for MTS website.
 //
-// Pricing (Shahid, Dec 18): $9.99/month. Trial code: $0.99 charged
-// today for 3 days, then $9.99/month unless cancelled. Stripe
-// mechanism: Checkout Session (mode=subscription) with the $9.99/mo
-// recurring price; with the trial code we add a $0.99 one-time line
-// item (charged today) and subscription_data[trial_period_days]=3,
-// which delays the first $9.99 charge by 3 days. Card is collected
-// up front (payment_method_collection=always) and terms are shown
-// on the paywall and in Checkout custom text.
+// Pricing (Shahid, Dec 18): $9.99/month. Trial code MTS99: $0.99
+// charged today for 3 days, then $9.99/month unless cancelled.
+// Free code MTSFREE: $0 charged today, 3-day free trial, then
+// $9.99/month unless cancelled. Stripe mechanism: Checkout Session
+// (mode=subscription) with the $9.99/mo recurring price; with the
+// paid trial code we add a $0.99 one-time line item (charged today)
+// and subscription_data[trial_period_days]=3, which delays the
+// first $9.99 charge by 3 days; with the free code we set only
+// trial_period_days=3 (no one-time line item, $0 due today). Card
+// is collected up front (payment_method_collection=always) and
+// terms are shown on the paywall and in Checkout custom text.
 //
 // Safety: the paywall only locks data when PAYWALL_ENABLED=1 AND
 // Stripe is configured. Until Shahid connects Stripe and the
@@ -18,13 +21,15 @@
 // Secrets (wrangler secret put / dashboard, never in code):
 //   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET
 // Vars: PAYWALL_ENABLED ("1" to enforce), OWNER_EMAIL, TRIAL_CODE
-//   (default "MTS99"), SITE_URL (default request origin).
+//   (default "MTS99"), FREE_TRIAL_CODE (default "MTSFREE"),
+//   SITE_URL (default request origin).
 
 export interface BillingEnv {
   DB: D1Database;
   PAYWALL_ENABLED?: string;
   OWNER_EMAIL?: string;
   TRIAL_CODE?: string;
+  FREE_TRIAL_CODE?: string;
   SITE_URL?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
@@ -34,6 +39,7 @@ export const PRICE_CENTS = 999;
 export const TRIAL_CENTS = 99;
 export const TRIAL_DAYS = 3;
 export const DEFAULT_TRIAL_CODE = "MTS99";
+export const DEFAULT_FREE_TRIAL_CODE = "MTSFREE";
 
 export function paywallEnabled(env: BillingEnv): boolean {
   return env.PAYWALL_ENABLED === "1" || env.PAYWALL_ENABLED === "true";
@@ -73,10 +79,20 @@ export function normalizeEmail(email: string): string {
 export function validEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 254;
 }
+export type TrialKind = "paid" | "free";
+/** Which trial a code unlocks: MTS99 = $0.99 for 3 days, MTSFREE = $0 for 3 days. */
+export function trialKindForCode(env: BillingEnv, code: string | undefined): TrialKind | null {
+  if (!code) return null;
+  const given = code.trim().toUpperCase();
+  if (!given) return null;
+  const paid = (env.TRIAL_CODE || DEFAULT_TRIAL_CODE).trim().toUpperCase();
+  const free = (env.FREE_TRIAL_CODE || DEFAULT_FREE_TRIAL_CODE).trim().toUpperCase();
+  if (given === free) return "free";
+  if (given === paid) return "paid";
+  return null;
+}
 export function trialCodeMatches(env: BillingEnv, code: string | undefined): boolean {
-  if (!code) return false;
-  const expected = (env.TRIAL_CODE || DEFAULT_TRIAL_CODE).trim().toUpperCase();
-  return code.trim().toUpperCase() === expected;
+  return trialKindForCode(env, code) !== null;
 }
 
 // ---- crypto helpers (WebCrypto; works in Workers and Node 19+) ----
@@ -158,6 +174,7 @@ export function checkoutParams(opts: {
   email: string;
   origin: string;
   trial: boolean;
+  freeTrial?: boolean;
   customerId?: string | null;
 }): Record<string, string> {
   const p: Record<string, string> = {
@@ -175,9 +192,11 @@ export function checkoutParams(opts: {
     success_url: `${opts.origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${opts.origin}/?checkout=cancelled`,
     payment_method_collection: "always",
-    "custom_text[submit][message]": opts.trial
-      ? "$0.99 today for 3 days, then $9.99/month. Cancel anytime before the 3 days end and you will not be charged $9.99."
-      : "$9.99/month. Cancel anytime.",
+    "custom_text[submit][message]": opts.freeTrial
+      ? "Free for 3 days, then $9.99/month. Cancel anytime before the 3 days end and you will not be charged."
+      : opts.trial
+        ? "$0.99 today for 3 days, then $9.99/month. Cancel anytime before the 3 days end and you will not be charged $9.99."
+        : "$9.99/month. Cancel anytime.",
   };
   if (opts.customerId) p.customer = opts.customerId;
   else p.customer_email = opts.email;
@@ -188,6 +207,11 @@ export function checkoutParams(opts: {
     p["line_items[1][price_data][product_data][name]"] = "MTS 3-day trial";
     p["subscription_data[trial_period_days]"] = String(TRIAL_DAYS);
     p["metadata[trial]"] = "1";
+  }
+  if (opts.freeTrial) {
+    // Free trial: trial period only — NO one-time line item, $0 due today.
+    p["subscription_data[trial_period_days]"] = String(TRIAL_DAYS);
+    p["metadata[trial]"] = "free";
   }
   return p;
 }
@@ -444,11 +468,19 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
     if (!stripeConfigured(env)) return json({ error: "Payments are not set up yet." }, 503);
     if (isEntitled(user)) return json({ error: "You already have access." }, 409);
     const code = typeof body.code === "string" ? body.code : undefined;
-    if (code && !trialCodeMatches(env, code)) return json({ error: "That code is not valid." }, 400);
+    const kind = trialKindForCode(env, code);
+    if (code && !kind) return json({ error: "That code is not valid." }, 400);
     const session = await stripePost(
       env,
       "checkout/sessions",
-      checkoutParams({ userId: user.id, email: user.email, origin, trial: Boolean(code), customerId: user.stripe_customer_id }),
+      checkoutParams({
+        userId: user.id,
+        email: user.email,
+        origin,
+        trial: kind === "paid",
+        freeTrial: kind === "free",
+        customerId: user.stripe_customer_id,
+      }),
     );
     return json({ url: session.url });
   }
