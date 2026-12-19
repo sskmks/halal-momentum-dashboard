@@ -64,6 +64,10 @@ export const api = {
   getTickerDetail: (args: { ticker: string }) => call<TickerDetail>("getTickerDetail", args),
   getTickerNews: (args: { ticker: string }) => call<TickerNewsResponse>("getTickerNews", args),
   getChart: (args: { ticker: string; timeframe: ChartTimeframe }) => call<ChartResponse>("getChart", args),
+  // "Ask MTS" helper — a dedicated route in worker/src/index.ts (not
+  // a paywalled Action), so visitors can use it before subscribing.
+  askMts: (args: { question: string; history?: { role: string; content: string }[] }) =>
+    call<{ answer: string; status: "answered" | "refused" }>("askMts", args),
 };
 
 // Same helper shape the original api.ts exported, so App.tsx's
