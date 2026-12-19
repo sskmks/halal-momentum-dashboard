@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
 import { ChartPanel } from "./ChartPanel";
+import { groupRows, type CardGroup } from "./groups";
 import type { ScanRow, SessionKind, SheetTick } from "./types";
 
 type Dash = ApiResponse<typeof api, "getDashboard">;
@@ -619,6 +620,10 @@ export function App() {
   const [loadError, setLoadError] = useState(false);
   const [selected, setSelected] = useState<{ ticker: string; row: Row | undefined } | null>(null);
   const [showFiltered, setShowFiltered] = useState(false);
+  // Which stat-card group the main list shows. "main" is the toggle's
+  // own list (clean business / halal) — both toggle buttons and the
+  // Business/Halal card land here.
+  const [cardGroup, setCardGroup] = useState<CardGroup>("main");
   const [filter, setFilter] = useState("");
   const [listMode, setListMode] = useStored("halal-list-mode", "list1", ["list1", "list2"] as const);
   const [viewMode, setViewMode] = useState<"phone" | "laptop">(() => {
@@ -790,23 +795,23 @@ export function App() {
   // List membership (Dec 19): List 1 = every business-clean mover,
   // List 2 = every mover halal in any one source. No other filter —
   // the 5 Pillars gate was removed completely.
-  const { mainList, filteredList } = useMemo(() => {
-    const passes = (r: Row) => (isList2 ? r.list2Verdict === "halal" : r.businessStatus === "clean");
-    const main = rows.filter(passes);
-    const filtered = rows.filter((r) => !passes(r));
-    return { mainList: main, filteredList: filtered };
-  }, [rows, isList2]);
+  const { mainList, filteredList, displayList } = useMemo(() => {
+    const main = groupRows(rows, listMode, "main");
+    const filtered = groupRows(rows, listMode, "filtered");
+    const display = groupRows(rows, listMode, cardGroup);
+    return { mainList: main, filteredList: filtered, displayList: display };
+  }, [rows, listMode, cardGroup]);
 
   const q = filter.trim().toUpperCase();
   const matches = (ticker: string, name: string) => !q || ticker.includes(q) || name.toUpperCase().includes(q);
-  const shownMain = mainList.filter((r) => matches(r.ticker, r.name));
+  const shownMain = displayList.filter((r) => matches(r.ticker, r.name));
   const shownFiltered = filteredList.filter((r) => matches(r.ticker, r.name));
 
-  const stats = [
-    { label: "Top Gainers", value: rows.length || data?.gainersCount || 0, sub: "all prices", color: "var(--text)", glow: "rgba(147,161,175,0.5)", icon: <Layers size={13} aria-hidden /> },
-    { label: isList2 ? "Halal" : "Business clean", value: mainList.length, sub: isList2 ? "MX, Musaffa or Zoya" : "passed the screen", color: isList2 ? "var(--accent)" : "#f7b955", glow: "rgba(0,214,150,0.65)", icon: <ShieldCheck size={13} aria-hidden /> },
-    { label: "To check", value: rows.filter((r) => (isList2 ? r.list2Verdict === "check" : r.businessStatus === "unknown")).length, sub: "not verified yet", color: "var(--warn)", glow: "rgba(247,185,85,0.6)", icon: <CircleHelp size={13} aria-hidden /> },
-    { label: "Filtered out", value: filteredList.length, sub: isList2 ? "not halal · checking" : "haram · checking", color: "var(--loss)", glow: "rgba(255,99,99,0.55)", icon: <ShieldX size={13} aria-hidden /> },
+  const stats: { group: CardGroup; label: string; value: number; sub: string; color: string; glow: string; icon: ReactNode }[] = [
+    { group: "all", label: "Top Gainers", value: rows.length || data?.gainersCount || 0, sub: "all prices", color: "var(--text)", glow: "rgba(147,161,175,0.5)", icon: <Layers size={13} aria-hidden /> },
+    { group: "main", label: isList2 ? "Halal" : "Business clean", value: mainList.length, sub: isList2 ? "MX, Musaffa or Zoya" : "passed the screen", color: isList2 ? "var(--accent)" : "#f7b955", glow: "rgba(0,214,150,0.65)", icon: <ShieldCheck size={13} aria-hidden /> },
+    { group: "check", label: "To check", value: groupRows(rows, listMode, "check").length, sub: "not verified yet", color: "var(--warn)", glow: "rgba(247,185,85,0.6)", icon: <CircleHelp size={13} aria-hidden /> },
+    { group: "filtered", label: "Filtered out", value: filteredList.length, sub: isList2 ? "not halal · checking" : "haram · checking", color: "var(--loss)", glow: "rgba(255,99,99,0.55)", icon: <ShieldX size={13} aria-hidden /> },
   ];
 
   const detailNode = selected ? (
@@ -856,19 +861,19 @@ export function App() {
         </div>
         <div className="mts-list">
         {shownMain.map((r, i) => (
-          <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} mode={badgeMode} />
+          <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} showBadge={cardGroup === "filtered"} mode={badgeMode} />
         ))}
         </div>
         {data && shownMain.length === 0 && (
           <p className="px-4 py-6 text-center text-sm text-[var(--dim)]">
-            {filter ? "No gainers match that search." : "None in this list yet — see Filtered Out."}
+            {filter ? "No gainers match that search." : cardGroup === "filtered" ? "No match." : "None in this list yet — see Filtered Out."}
           </p>
         )}
         {!data && !loadError && <p className="px-4 py-6 text-center text-sm text-[var(--dim)]">Loading…</p>}
         {!data && loadError && <p className="px-4 py-6 text-center text-sm" style={{ color: "var(--loss)" }}>Couldn't load. Tap Refresh.</p>}
       </div>
 
-      {(data && filteredList.length > 0) && (
+      {(data && filteredList.length > 0 && cardGroup !== "filtered") && (
         <section aria-label="Filtered out" className="mt-5">
           <button type="button" aria-expanded={showFiltered} onClick={() => setShowFiltered((v) => !v)}
             className="flex w-full items-center justify-between rounded-2xl border px-3.5 py-3 text-[15px] font-bold shadow-lg"
@@ -970,7 +975,7 @@ export function App() {
           ] as const).map((t) => {
             const active = listMode === t.key;
             return (
-              <button key={t.key} type="button" aria-pressed={active} onClick={() => setListMode(t.key)}
+              <button key={t.key} type="button" aria-pressed={active} onClick={() => { setListMode(t.key); setCardGroup("main"); }}
                 className="rounded-2xl px-2.5 py-2 text-left"
                 style={active
                   ? { background: t.bg, boxShadow: `inset 0 0 0 1.5px ${t.ring}, inset 0 1px 0 rgba(255,255,255,0.10), 0 4px 12px rgba(0,0,0,0.35)` }
@@ -994,13 +999,25 @@ export function App() {
         )}
 
         <div className="mt-3 grid grid-cols-4 gap-2">
-          {stats.map((s) => (
-            <div key={s.label} className="stat-3d px-2.5 py-2.5" style={{ "--stat-glow": s.glow } as CSSProperties}>
-              <p className="flex items-center gap-1 truncate text-[10px] font-bold uppercase tracking-wider" style={{ color: s.color }}>{s.icon} {s.label}</p>
-              <p className="num mt-1 text-[20px] font-bold leading-none" style={{ color: s.color }}>{s.value.toLocaleString()}</p>
-              <p className="mt-1 truncate text-[10px] text-[var(--dim2)]">{s.sub}</p>
-            </div>
-          ))}
+          {stats.map((s) => {
+            const active = cardGroup === s.group;
+            return (
+              <button key={s.group} type="button" aria-pressed={active} aria-label={`Show ${s.label} list`}
+                onClick={() => setCardGroup(s.group)}
+                className="stat-3d px-2.5 py-2.5 text-left"
+                style={{
+                  "--stat-glow": s.glow,
+                  ...(active ? {
+                    borderColor: s.color,
+                    boxShadow: `inset 0 0 0 1.5px ${s.color}, inset 0 1px 0 rgba(255,255,255,0.08), inset 0 -10px 18px rgba(0,0,0,0.28), 0 8px 20px rgba(0,0,0,0.4)`,
+                  } : {}),
+                } as CSSProperties}>
+                <p className="flex items-center gap-1 truncate text-[10px] font-bold uppercase tracking-wider" style={{ color: s.color }}>{s.icon} {s.label}</p>
+                <p className="num mt-1 text-[20px] font-bold leading-none" style={{ color: s.color }}>{s.value.toLocaleString()}</p>
+                <p className="mt-1 truncate text-[10px] text-[var(--dim2)]">{s.sub}</p>
+              </button>
+            );
+          })}
         </div>
 
         {isLaptop && selected ? (
