@@ -2257,6 +2257,9 @@ async function storeSnapshot(
       throw e;
     }
   }
+  // A fresh snapshot just landed in D1: the next shared read must
+  // reload it, not serve the pre-scan cache entry.
+  invalidateSnapshotCache();
 }
 
 /** Write back only the rows enrichment actually changed (the
@@ -2830,6 +2833,16 @@ async function fetchLiveTick(ctx: Ctx, session?: WebullRankType): Promise<Snapsh
   lastLiveTickStartedAt.set(picked, Date.now());
   const job = (async (): Promise<Snapshot | null> => {
     try {
+      const db = ctx.db;
+      // Start the previous-snapshot D1 read and the persisted-cache
+      // load BEFORE the Webull fetch, not after it: they are
+      // independent of the ranking, so their latency hides behind
+      // the fetch (~0.8-1s) instead of adding to it. Both promises
+      // carry their own catch from the moment they are created,
+      // so a ranking failure below can never leave an unhandled
+      // rejection behind.
+      const prevPromise: Promise<Snapshot | null> = loadSnapshotShared(db).catch(() => lastGoodSnapshot);
+      const cachesPromise = ensureCachesLoaded(db).catch(() => undefined);
       let ranked: RawRow[];
       try {
         ranked = await fetchWebullRanking(picked, 8_000);
@@ -2846,17 +2859,11 @@ async function fetchLiveTick(ctx: Ctx, session?: WebullRankType): Promise<Snapsh
         liveTickMinGapMs = Math.max(LIVE_TICK_MIN_GAP_MS, liveTickMinGapMs / 2);
       }
 
-      const db = ctx.db;
       // Previous stored snapshot: a D1 READ (cheap; unaffected by
       // the row-write limit), plus the persisted caches seeding
       // the layers. Neither waits on enrichment fetches.
-      let prev: Snapshot | null = null;
-      try {
-        prev = await loadSnapshotShared(db);
-      } catch {
-        prev = lastGoodSnapshot;
-      }
-      await ensureCachesLoaded(db).catch(() => undefined);
+      const prev: Snapshot | null = await prevPromise;
+      await cachesPromise;
       businessMapSnapshot(); // kick Nasdaq refresh behind the tick if stale
       const prevByTicker = new Map((prev?.rows ?? []).map((r) => [r.ticker, r]));
       const overrideMap = new Map(
@@ -2990,17 +2997,35 @@ type Snapshot = {
 let lastGoodSnapshot: Snapshot | null = null;
 
 // Shared D1 snapshot read: concurrent visitors coalesce into one
-// load, and the result is reused for ~800ms, so a crowd polling
+// load, and the result is reused for ~2.5s, so a crowd polling
 // every second does not multiply D1 reads either. (Per-isolate
-// memory; D1 itself is the cross-isolate shared layer.)
+// memory; D1 itself is the cross-isolate shared layer.) The TTL
+// was 800ms, which a ~1s tick cadence could essentially never
+// hit: each tick's load starts after the previous tick's load
+// finished, so loads landed ~1s+ apart and every tick paid the
+// full D1 load. At 2.5s most ticks reuse the cache. Anything
+// that writes snapshot inputs (a full scan's store, a star /
+// override / halal-list mutation) invalidates immediately via
+// invalidateSnapshotCache(), so the longer TTL never delays a
+// user's own change or a scan landing — it only absorbs the
+// redundant reloads in between. The generation counter keeps a
+// load that started before an invalidation from re-caching the
+// pre-write snapshot when it lands.
+const SNAPSHOT_CACHE_TTL_MS = 2_500;
 let snapshotLoadInFlight: Promise<Snapshot> | null = null;
 let snapshotCache: { at: number; snap: Snapshot } | null = null;
+let snapshotCacheGen = 0;
+function invalidateSnapshotCache(): void {
+  snapshotCacheGen++;
+  snapshotCache = null;
+}
 async function loadSnapshotShared(db: Db): Promise<Snapshot> {
-  if (snapshotCache && Date.now() - snapshotCache.at < 800) return snapshotCache.snap;
+  if (snapshotCache && Date.now() - snapshotCache.at < SNAPSHOT_CACHE_TTL_MS) return snapshotCache.snap;
   if (snapshotLoadInFlight) return snapshotLoadInFlight;
+  const gen = snapshotCacheGen;
   snapshotLoadInFlight = loadSnapshotFromDb(db)
     .then((snap) => {
-      snapshotCache = { at: Date.now(), snap };
+      if (gen === snapshotCacheGen) snapshotCache = { at: Date.now(), snap };
       return snap;
     })
     .finally(() => {
@@ -3009,18 +3034,19 @@ async function loadSnapshotShared(db: Db): Promise<Snapshot> {
   return snapshotLoadInFlight;
 }
 
-/** Read the stored snapshot from D1. Reads only — no writes. */
+/** Read the stored snapshot from D1. Reads only — no writes.
+ * The five selects hit independent tables, so they run
+ * concurrently (Promise.all): serial awaits cost five D1 round
+ * trips on the tick path, parallel costs one round trip's latency. */
 async function loadSnapshotFromDb(db: Db): Promise<Snapshot> {
-  const metaRows = await db.select().from(schema.scanMeta).limit(1);
+  const [metaRows, rows, halal, stars, overrides] = await Promise.all([
+    db.select().from(schema.scanMeta).limit(1),
+    db.select().from(schema.scanRows).orderBy(asc(schema.scanRows.id)).limit(MAX_STORED_ROWS),
+    db.select().from(schema.halalTickers).orderBy(asc(schema.halalTickers.ticker)),
+    db.select().from(schema.starred),
+    db.select().from(schema.businessOverrides).orderBy(asc(schema.businessOverrides.ticker)),
+  ]);
   const meta = metaRows[0];
-  const rows = await db
-    .select()
-    .from(schema.scanRows)
-    .orderBy(asc(schema.scanRows.id))
-    .limit(MAX_STORED_ROWS);
-  const halal = await db.select().from(schema.halalTickers).orderBy(asc(schema.halalTickers.ticker));
-  const stars = await db.select().from(schema.starred);
-  const overrides = await db.select().from(schema.businessOverrides).orderBy(asc(schema.businessOverrides.ticker));
   return {
     asOf: meta ? meta.asOf : null,
     scanAsOf: meta ? meta.asOf : null,
@@ -3299,6 +3325,33 @@ const dashboardResponse = z.object({
   live: z.boolean(),
   liveBackedOff: z.boolean(),
 });
+
+// Hot-path payload trim (Dec 18 speed pass): the ~1s liveTick
+// response used to serialize cleanMovers / pillarMovers /
+// list2PillarMovers — up to 90 extra rows, ~18% of the ~399KB
+// payload — that the website client never reads (verified by grep:
+// the names exist in client code only as fields of the shared
+// DashboardResponse type; no component or hook reads them, and the
+// rows they duplicated are already in `rows`). liveTick omits them;
+// the full getDashboard response keeps them unchanged.
+const liveTickResponse = dashboardResponse.omit({
+  cleanMovers: true,
+  pillarMovers: true,
+  list2PillarMovers: true,
+});
+
+type DashboardPayload = z.infer<typeof dashboardResponse>;
+type LiveTickPayload = z.infer<typeof liveTickResponse>;
+
+function toLiveTickPayload(dash: DashboardPayload): LiveTickPayload {
+  const {
+    cleanMovers: _cleanMovers,
+    pillarMovers: _pillarMovers,
+    list2PillarMovers: _list2PillarMovers,
+    ...rest
+  } = dash;
+  return rest;
+}
 
 const sweepResponse = z.object({
   ok: z.boolean(),
@@ -4215,24 +4268,27 @@ export const Actions: Record<string, ActionDef> = {
     request: z.object({
       session: z.enum(["preMarket", "1d", "afterMarket"]).optional(),
     }),
-    response: dashboardResponse,
-    async handler(ctx, args): Promise<z.infer<typeof dashboardResponse>> {
+    // Trimmed hot-path schema: no cleanMovers / pillarMovers /
+    // list2PillarMovers (see liveTickResponse above). getDashboard
+    // keeps the full dashboardResponse.
+    response: liveTickResponse,
+    async handler(ctx, args): Promise<z.infer<typeof liveTickResponse>> {
       // A manually picked session is served live even outside the
       // auto window; auto ticks keep the active-session gate.
       if (args.session || inActiveSession(new Date())) {
         try {
           const snap = await fetchLiveTick(ctx, args.session);
-          if (snap) return buildDashboardFromSnapshot(snap);
+          if (snap) return toLiveTickPayload(buildDashboardFromSnapshot(snap));
         } catch {
           // Fall through to the stored snapshot below.
         }
       }
       try {
-        return readDashboard(ctx);
+        return toLiveTickPayload(await readDashboard(ctx));
       } catch (e) {
         // D1 unreadable too: serve the last good snapshot held in
         // this isolate's memory rather than failing outright.
-        if (lastGoodSnapshot) return buildDashboardFromSnapshot(lastGoodSnapshot);
+        if (lastGoodSnapshot) return toLiveTickPayload(buildDashboardFromSnapshot(lastGoodSnapshot));
         throw e;
       }
     },
@@ -4402,6 +4458,7 @@ export const Actions: Record<string, ActionDef> = {
           .set({ businessStatus: verdict.status, businessReason: verdict.reason })
           .where(eq(schema.scanRows.ticker, ticker));
       }
+      invalidateSnapshotCache();
       return { ok: true };
     },
   }),
@@ -4429,6 +4486,7 @@ export const Actions: Record<string, ActionDef> = {
         const [first, ...rest] = statements;
         if (first) await db.batch([first, ...rest]);
       }
+      invalidateSnapshotCache();
       return { added: fresh.length, total: before.length + fresh.length };
     },
   }),
@@ -4442,6 +4500,7 @@ export const Actions: Record<string, ActionDef> = {
       if (!/^[A-Z]{1,5}$/.test(ticker)) throw new Error("Enter a valid ticker (1-5 letters).");
       const db = ctx.db;
       await db.insert(schema.halalTickers).values({ ticker }).onConflictDoNothing();
+      invalidateSnapshotCache();
       return { ok: true };
     },
   }),
@@ -4453,6 +4512,7 @@ export const Actions: Record<string, ActionDef> = {
     handler: async (ctx, args): Promise<{ ok: true }> => {
       const db = ctx.db;
       await db.delete(schema.halalTickers).where(eq(schema.halalTickers.ticker, args.ticker.toUpperCase()));
+      invalidateSnapshotCache();
       return { ok: true };
     },
   }),
@@ -4464,6 +4524,7 @@ export const Actions: Record<string, ActionDef> = {
     handler: async (ctx): Promise<{ ok: true }> => {
       const db = ctx.db;
       await db.delete(schema.halalTickers);
+      invalidateSnapshotCache();
       return { ok: true };
     },
   }),
@@ -4478,9 +4539,11 @@ export const Actions: Record<string, ActionDef> = {
       const existing = await db.select().from(schema.starred).where(eq(schema.starred.ticker, ticker));
       if (existing.length > 0) {
         await db.delete(schema.starred).where(eq(schema.starred.ticker, ticker));
+        invalidateSnapshotCache();
         return { starred: false };
       }
       await db.insert(schema.starred).values({ ticker }).onConflictDoNothing();
+      invalidateSnapshotCache();
       return { starred: true };
     },
   }),
