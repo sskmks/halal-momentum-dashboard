@@ -14,6 +14,7 @@ import {
   buildMessages,
   classifyQuestion,
   detectRefusal,
+  finalizeModelReply,
 } from "../build-test/assistant.mjs";
 
 test("info sheet carries the current pricing and trial facts", () => {
@@ -93,4 +94,66 @@ test("buildMessages puts the grounded system prompt first and caps history", () 
 
 test("model is a small Workers AI model (no external provider)", () => {
   assert.match(ASSISTANT_MODEL, /^@cf\//);
+});
+
+test("price answers must always include the free trial, in full form", () => {
+  // The exact full-form sentence Shahid approved (Dec 19 fix).
+  assert.match(
+    MTS_INFO_SHEET,
+    /free for the first 3 days with code MTSFREE or MTS99, then\s+\$5\.99\/month/i,
+  );
+  assert.match(MTS_INFO_SHEET, /ALWAYS give the price in exactly this full form/);
+  assert.match(MTS_INFO_SHEET, /never state the \$5\.99\/month price without the free trial/i);
+  // …and the system prompt repeats the rule where the model reads it.
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /PRICE RULE/);
+  assert.match(
+    ASSISTANT_SYSTEM_PROMPT,
+    /free for the first 3 days with code MTSFREE or MTS99, then\s+\$5\.99\/month/,
+  );
+});
+
+test("prompt forbids opening an answered reply with the refusal marker", () => {
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /NEVER begin an answered reply/);
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /never say that phrase and then answer anyway/i);
+});
+
+test("finalizeModelReply leaves a plain answer untouched", () => {
+  const r = finalizeModelReply(
+    "Assalamu alaikum. MTS is free for the first 3 days with code MTSFREE or MTS99, then $5.99/month.",
+  );
+  assert.equal(r.status, "answered");
+  assert.match(r.answer, /free for the first 3 days/);
+  assert.doesNotMatch(r.answer, /can't help with that/i);
+});
+
+test("finalizeModelReply keeps genuine refusals untouched", () => {
+  const advice = finalizeModelReply(
+    `${REFUSAL_MARKER}, but I can explain how MTS works. MTS is a screening tool only — not financial advice — so I can't recommend buying or selling any stock.`,
+  );
+  assert.equal(advice.status, "refused");
+  assert.ok(advice.answer.startsWith(REFUSAL_MARKER));
+  const fatwa = finalizeModelReply(
+    `${REFUSAL_MARKER}. MTS is a screening tool only — not a fatwa — so for a religious ruling please ask a qualified scholar.`,
+  );
+  assert.equal(fatwa.status, "refused");
+  assert.ok(fatwa.answer.startsWith(REFUSAL_MARKER));
+  const bare = finalizeModelReply(`${REFUSAL_MARKER}.`);
+  assert.equal(bare.status, "refused");
+});
+
+test("finalizeModelReply strips a stray marker from a real answer", () => {
+  // Marker at the very start, then a correct sheet-based answer.
+  const atStart = finalizeModelReply(
+    `${REFUSAL_MARKER}. MTS is a live halal momentum screener that shows the Top Gainers list, checked first for halal cleanliness, updating about every second while the site is open.`,
+  );
+  assert.equal(atStart.status, "answered");
+  assert.doesNotMatch(atStart.answer, /can't help with that/i);
+  assert.ok(atStart.answer.startsWith("MTS is a live halal momentum screener"));
+  // The exact live quirk (Dec 19): greeting, marker, then the answer.
+  const afterGreeting = finalizeModelReply(
+    `Assalamu alaikum. ${REFUSAL_MARKER}. The Clean Business list on MTS shows stocks that pass a business-only screen, which looks at what the company actually does (its sector, industry, and business).`,
+  );
+  assert.equal(afterGreeting.status, "answered");
+  assert.doesNotMatch(afterGreeting.answer, /can't help with that/i);
+  assert.ok(afterGreeting.answer.startsWith("Assalamu alaikum. The Clean Business list"));
 });
