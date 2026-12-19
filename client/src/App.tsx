@@ -116,22 +116,24 @@ function BusinessBadge({ row, mode = "list1" }: { row: Row; mode?: BadgeMode }) 
   return <span className={`${base} bg-[var(--warn-bg)] text-[var(--warn)] ring-[var(--warn)]/30`} title={row.businessReason}><CircleHelp size={11} strokeWidth={2.75} aria-hidden /> CHECK BUSINESS</span>;
 }
 
-/* Tiny status pill beside the ticker in every list view — the ONLY
-   status pill in a list row, priority from statusLabelKind. Same
-   badge-3d pill family as BusinessBadge, one size smaller. It may
-   shrink (min-w-0 + truncated text) so it can never push into the
-   price/% column. */
+/* Tiny status pill in every list view — the ONLY status pill in a
+   list row, priority from statusLabelKind. Same badge-3d pill family
+   as BusinessBadge, one size smaller. Since Dec 19 it sits on its
+   OWN line directly above the ticker (see .mts-symbol in theme.css),
+   so it never shares width with the ticker/country: shrink-0 and no
+   truncation — the full word always shows and the price/% column can
+   never cover it. */
 function StatusLabel({ row }: { row: Row }) {
-  const base = "badge-3d inline-flex min-w-0 items-center gap-0.5 rounded px-1 py-px text-[8.5px] font-bold tracking-wide ring-1 ring-inset";
+  const base = "badge-3d inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-px text-[8.5px] font-bold tracking-wide ring-1 ring-inset";
   switch (statusLabelKind(row)) {
     case "halal":
-      return <span className={`${base} bg-[var(--halal-bg)] text-[var(--accent)] ring-[var(--accent)]/30`} title={row.list2Reason}><ShieldCheck size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span className="truncate">halal</span></span>;
+      return <span className={`${base} bg-[var(--halal-bg)] text-[var(--accent)] ring-[var(--accent)]/30`} title={row.list2Reason}><ShieldCheck size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span>halal</span></span>;
     case "clean":
-      return <span className={`${base} bg-[var(--warn-bg)] text-[var(--warn)] ring-[var(--warn)]/30`} title={row.businessReason}><ShieldCheck size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span className="truncate">clean</span></span>;
+      return <span className={`${base} bg-[var(--warn-bg)] text-[var(--warn)] ring-[var(--warn)]/30`} title={row.businessReason}><ShieldCheck size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span>clean</span></span>;
     case "haram":
-      return <span className={`${base} bg-[var(--loss-bg)] text-[var(--loss)] ring-[var(--loss)]/30`} title={row.businessStatus === "haram" ? row.businessReason : row.list2Reason}><ShieldX size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span className="truncate">haram</span></span>;
+      return <span className={`${base} bg-[var(--loss-bg)] text-[var(--loss)] ring-[var(--loss)]/30`} title={row.businessStatus === "haram" ? row.businessReason : row.list2Reason}><ShieldX size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span>haram</span></span>;
     case "unknown":
-      return <span className={`${base} bg-[var(--surface2)] text-[var(--dim)] ring-white/10`} title={row.businessReason}><CircleHelp size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span className="truncate">unknown</span></span>;
+      return <span className={`${base} bg-[var(--surface2)] text-[var(--dim)] ring-white/10`} title={row.businessReason}><CircleHelp size={9} strokeWidth={2.75} className="shrink-0" aria-hidden /><span>unknown</span></span>;
   }
 }
 
@@ -163,11 +165,13 @@ const StockRow = memo(function StockRow({ row, rank, onOpen, onStar }: {
       <button type="button" aria-label={`Open ${row.ticker} details`} onClick={() => onOpen(row.ticker)} className="mts-row-main">
         <span className="mts-rank"><RankMark rank={rank} /></span>
         <span className="mts-symbol">
-          <span className="num text-[15px] font-bold tracking-tight">{row.ticker}</span>
-          {row.displayCountry ? <span className="text-[11px] font-semibold text-[var(--dim)]">{row.displayCountry}</span> : null}
-          <StatusLabel row={row} />
-          {fresh && <FireBadge newsAt={row.newsAt} />}
-          <span className="mts-name">{row.name}</span>
+          <span className="mts-symbol-label"><StatusLabel row={row} /></span>
+          <span className="mts-symbol-main">
+            <span className="num text-[15px] font-bold tracking-tight">{row.ticker}</span>
+            {row.displayCountry ? <span className="text-[11px] font-semibold text-[var(--dim)]">{row.displayCountry}</span> : null}
+            {fresh && <FireBadge newsAt={row.newsAt} />}
+            <span className="mts-name">{row.name}</span>
+          </span>
         </span>
         <span className="mts-pricepct">
           <span className="num text-[14px] font-bold leading-tight">{fmtPrice(row.price)}</span>
