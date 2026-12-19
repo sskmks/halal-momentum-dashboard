@@ -20,13 +20,16 @@
 //
 // Secrets (wrangler secret put / dashboard, never in code):
 //   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET
-// Vars: PAYWALL_ENABLED ("1" to enforce), OWNER_EMAIL, TRIAL_CODE
-//   (default "MTS99"), FREE_TRIAL_CODE (default "MTSFREE"),
-//   SITE_URL (default request origin).
+// Vars: PAYWALL_ENABLED ("1" to enforce), FREE_WITH_ACCOUNT ("1" =
+//   sign-in required but free: any registered account is entitled,
+//   no subscription — Dec 19, 2026, until Shahid says stop),
+//   OWNER_EMAIL, TRIAL_CODE (default "MTS99"), FREE_TRIAL_CODE
+//   (default "MTSFREE"), SITE_URL (default request origin).
 
 export interface BillingEnv {
   DB: D1Database;
   PAYWALL_ENABLED?: string;
+  FREE_WITH_ACCOUNT?: string;
   OWNER_EMAIL?: string;
   TRIAL_CODE?: string;
   FREE_TRIAL_CODE?: string;
@@ -51,6 +54,21 @@ export function paywallEnforced(env: BillingEnv): boolean {
   return paywallEnabled(env) && stripeConfigured(env);
 }
 
+/**
+ * Free-with-account mode (Dec 19, 2026): when FREE_WITH_ACCOUNT is
+ * "1"/"true", the site still requires sign-in, but ANY registered
+ * account is entitled — no card, no trial, no subscription. When the
+ * var is off/absent, every function below reduces to the exact paid
+ * paywall behavior from before this mode existed.
+ */
+export function freeWithAccount(env: BillingEnv): boolean {
+  return env.FREE_WITH_ACCOUNT === "1" || env.FREE_WITH_ACCOUNT === "true";
+}
+/** True when data actions require an account at all (paid OR free mode). */
+export function gateActive(env: BillingEnv): boolean {
+  return paywallEnforced(env) || freeWithAccount(env);
+}
+
 export interface UserRow {
   id: string;
   email: string;
@@ -70,6 +88,18 @@ export function isEntitled(user: UserRow | null, nowSec = Math.floor(Date.now() 
   // past_due keeps access only until period end (Stripe retries).
   if (user.current_period_end && user.current_period_end < nowSec && s !== "active" && s !== "trialing") return false;
   return true;
+}
+
+/**
+ * Entitlement under the CURRENT mode. Free-with-account mode: any
+ * signed-in user. Gate fully off: everyone (matches the historical
+ * /api/auth/me `entitled` reporting). Paid mode: isEntitled, exactly
+ * as before.
+ */
+export function entitledNow(env: BillingEnv, user: UserRow | null, nowSec = Math.floor(Date.now() / 1000)): boolean {
+  if (freeWithAccount(env)) return user !== null;
+  if (!paywallEnforced(env)) return true;
+  return isEntitled(user, nowSec);
 }
 
 export function normalizeEmail(email: string): string {
@@ -328,11 +358,11 @@ async function applySubscription(
   entitlementCache.clear();
 }
 
-function publicUser(user: UserRow | null): Record<string, unknown> | null {
+function publicUser(user: UserRow | null, entitled: boolean = user ? isEntitled(user) : false): Record<string, unknown> | null {
   if (!user) return null;
   return {
     email: user.email,
-    entitled: isEntitled(user),
+    entitled,
     isOwner: Boolean(user.is_owner),
     subscriptionStatus: user.subscription_status,
     currentPeriodEnd: user.current_period_end,
@@ -384,16 +414,23 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
   }
 
   if (path === "/api/auth/me" && request.method === "GET") {
-    // Fast path: paywall off + no cookie = no DB hit at all.
-    if (!paywallEnforced(env) && !cookieToken(request)) {
-      return json({ paywallEnabled: false, stripeConfigured: stripeConfigured(env), user: null, entitled: true });
+    // Fast path: gate fully off + no cookie = no DB hit at all.
+    if (!gateActive(env) && !cookieToken(request)) {
+      return json({
+        paywallEnabled: false,
+        freeWithAccount: freeWithAccount(env),
+        stripeConfigured: stripeConfigured(env),
+        user: null,
+        entitled: true,
+      });
     }
     const user = await currentUser(env, request);
     return json({
-      paywallEnabled: paywallEnforced(env),
+      paywallEnabled: gateActive(env),
+      freeWithAccount: freeWithAccount(env),
       stripeConfigured: stripeConfigured(env),
-      user: publicUser(user),
-      entitled: !paywallEnforced(env) || isEntitled(user),
+      user: publicUser(user, entitledNow(env, user)),
+      entitled: entitledNow(env, user),
     });
   }
 
@@ -435,7 +472,7 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
     if (!user) return json({ error: "Could not create account." }, 500);
     const token = await startSession(env, user.id);
     return json(
-      { user: publicUser(user), entitled: !paywallEnforced(env) || isEntitled(user) },
+      { user: publicUser(user, entitledNow(env, user)), entitled: entitledNow(env, user) },
       200,
       { "Set-Cookie": sessionCookie(token, SESSION_DAYS * 86400) },
     );
@@ -458,7 +495,8 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
 
   if (path === "/api/billing/checkout") {
     if (!stripeConfigured(env)) return json({ error: "Payments are not set up yet." }, 503);
-    if (isEntitled(user)) return json({ error: "You already have access." }, 409);
+    // Free-with-account mode: every signed-in user already has access.
+    if (isEntitled(user) || freeWithAccount(env)) return json({ error: "You already have access." }, 409);
     const code = typeof body.code === "string" ? body.code : undefined;
     const kind = trialKindForCode(env, code);
     if (code && !kind) return json({ error: "That code is not valid." }, 400);
