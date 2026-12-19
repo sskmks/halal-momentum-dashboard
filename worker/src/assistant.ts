@@ -63,10 +63,12 @@ WHAT EACH ROW SHOWS
   hours views, or leave it on Auto.
 
 PRICE AND FREE TRIAL
-- MTS costs $5.99/month.
-- Codes MTSFREE and MTS99 both give a FREE 3-day trial: $0 due today,
-  a card is collected at checkout, then $5.99/month starts on day 4
-  unless cancelled.
+- MTS is free for the first 3 days with code MTSFREE or MTS99, then
+  $5.99/month. ALWAYS give the price in exactly this full form when
+  answering any question about price, cost, plans, or trying MTS —
+  never state the $5.99/month price without the free trial.
+- The FREE 3-day trial means: $0 due today, a card is collected at
+  checkout, then $5.99/month starts on day 4 unless cancelled.
 - With no code, $5.99 is due today, then $5.99/month.
 
 ACCOUNTS
@@ -89,6 +91,16 @@ slang. Keep answers short (1–4 sentences unless a list is clearer).
 GROUNDING RULE — you may ONLY use facts from the MTS INFO SHEET below.
 Never invent features, prices, numbers, stock names, or results. If
 the answer is not in the info sheet, do not guess.
+
+PRICE RULE — whenever the visitor asks about price, cost, plans or
+trying MTS, ALWAYS include the free trial in your answer, in this
+form: "free for the first 3 days with code MTSFREE or MTS99, then
+$5.99/month". Never mention the price without the free trial.
+
+ANSWERED REPLIES — when you CAN answer from the info sheet, answer
+directly. NEVER begin an answered reply with "${REFUSAL_MARKER}", and
+never say that phrase and then answer anyway. That opening is ONLY
+for the refusals listed below.
 
 REFUSALS — begin your reply with exactly "${REFUSAL_MARKER}" and then
 politely explain, when the visitor asks for:
@@ -187,6 +199,63 @@ export function detectRefusal(answer: string): boolean {
   return answer.trimStart().startsWith(REFUSAL_MARKER);
 }
 
+// Safety net for a model quirk (seen live Dec 19): the model sometimes
+// opens with the refusal marker — at the very start, or right after
+// the "Assalamu alaikum." greeting — and then answers the question
+// correctly anyway. A genuine refusal is recognised by the refusal
+// explanations that follow the marker (the same phrases our own
+// REFUSAL_TEXT uses); a reply whose remainder is a real, sheet-based
+// answer without those phrases is an ANSWER with a stray marker, so
+// the marker phrase is stripped and the reply is logged as answered.
+// Genuine refusals are returned untouched.
+const REFUSAL_EXPLANATION_PHRASES = [
+  "not financial advice",
+  "not a fatwa",
+  "qualified scholar",
+  "for your safety",
+  "never share password",
+  "i can't recommend",
+  "can't recommend buying or selling",
+  "i can only answer",
+  "only answer questions about mts",
+  "ask a scholar",
+];
+
+function stripMarkerAt(text: string, at: number): string {
+  const rest = text.slice(at + REFUSAL_MARKER.length).replace(/^[\s.,;:!—–-]+/, "").trim();
+  return rest ? rest.charAt(0).toUpperCase() + rest.slice(1) : "";
+}
+
+export function finalizeModelReply(raw: string): AssistantReply {
+  const text = raw.trim();
+
+  // Where does a leading refusal marker sit, if anywhere? Either at
+  // the very start, or immediately after the greeting.
+  let markerAt = -1;
+  let greeting = "";
+  if (text.startsWith(REFUSAL_MARKER)) {
+    markerAt = 0;
+  } else {
+    const m = text.match(/^Assalamu alaikum\.\s*/i);
+    if (m && text.slice(m[0].length).startsWith(REFUSAL_MARKER)) {
+      greeting = m[0].trimEnd() + " ";
+      markerAt = m[0].length;
+    }
+  }
+  if (markerAt < 0) {
+    return { answer: text.slice(0, 1500), status: "answered" };
+  }
+
+  const rest = stripMarkerAt(text, markerAt);
+  const lower = rest.toLowerCase();
+  const isGenuineRefusal =
+    rest.length < 40 || REFUSAL_EXPLANATION_PHRASES.some((p) => lower.includes(p));
+  if (isGenuineRefusal) {
+    return { answer: text.slice(0, 1500), status: "refused" };
+  }
+  return { answer: (greeting + rest).slice(0, 1500), status: "answered" };
+}
+
 export function buildMessages(question: string, history: { role: string; content: string }[] = []) {
   const cleanHistory = history
     .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
@@ -279,10 +348,7 @@ export async function answerQuestion(
     })) as { response?: string };
     const text = (out.response ?? "").trim();
     if (!text) throw new Error("empty model response");
-    const reply: AssistantReply = {
-      answer: text.slice(0, 1500),
-      status: detectRefusal(text) ? "refused" : "answered",
-    };
+    const reply = finalizeModelReply(text);
     await logExchange(env, q, reply);
     return reply;
   } catch (e) {
