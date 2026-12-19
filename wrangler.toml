@@ -70,8 +70,15 @@ run_worker_first = true
 # ships whatever value is below, so change it only on Shahid's word.
 # Dec 19, 2026: Shahid set the site FREE for everyone until he says
 # stop → PAYWALL_ENABLED = "0" (dashboard fully open, no sign-in).
-# Flip it back to "1" to re-enable the paywall. Owner email is free
-# forever either way.
+# Dec 19, 2026 (later): Shahid chose SIGN-IN REQUIRED BUT FREE until
+# he says stop → PAYWALL_ENABLED = "1" (Gate engages) plus
+# FREE_WITH_ACCOUNT = "1" (billing.ts: any registered account is
+# entitled — no card, no trial, no subscription check; logged-out
+# visitors get 402 on data actions). To restore the paid $5.99
+# paywall exactly as before: set FREE_WITH_ACCOUNT = "0" and keep
+# PAYWALL_ENABLED = "1", then redeploy. Owner email is free forever
+# either way.
 [vars]
 OWNER_EMAIL = "shahidullahshahid805@gmail.com"
-PAYWALL_ENABLED = "0"
+PAYWALL_ENABLED = "1"
+FREE_WITH_ACCOUNT = "1"
