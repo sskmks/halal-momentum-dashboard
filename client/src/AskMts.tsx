@@ -67,19 +67,19 @@ export function AskMts() {
             zIndex: 60,
             display: "flex",
             alignItems: "center",
-            gap: 8,
-            padding: "12px 16px",
+            gap: 6,
+            padding: "9px 13px",
             borderRadius: 999,
             border: "1px solid var(--accent)",
             background: "var(--accent)",
             color: "var(--accent-text)",
             fontWeight: 700,
-            fontSize: 14,
+            fontSize: 13,
             boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
             cursor: "pointer",
           }}
         >
-          <MessageCircle size={18} /> Ask MTS
+          <MessageCircle size={16} /> Ask MTS
         </button>
       )}
       {open && (
