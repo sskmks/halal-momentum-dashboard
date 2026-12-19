@@ -893,7 +893,7 @@ export function App() {
       <details className="mt-6 text-sm text-[var(--dim)]">
         <summary className="cursor-pointer text-xs font-bold uppercase tracking-wider text-[var(--dim2)]">How the lists work ▸</summary>
         <div className="mt-2 space-y-1.5 rounded-2xl bg-[var(--surface)] p-4 text-[13px] leading-relaxed ring-1 ring-inset ring-white/5">
-          <p><strong className="text-[#f7b955]">clean business</strong> — Webull Top Gainers at any price, business-only screen: no pork, alcohol, gambling, riba finance, tobacco, cannabis, adult or weapons. Unverified shows CHECK BUSINESS in Filtered Out, never guessed clean.</p>
+          <p><strong className="text-[#f7b955]">clean business</strong> — Top Gainers at any price, business-only screen: no pork, alcohol, gambling, riba finance, tobacco, cannabis, adult or weapons. Unverified shows CHECK BUSINESS in Filtered Out, never guessed clean.</p>
           <p><strong className="text-[var(--accent)]">halal</strong> — halal in any one of MX, Musaffa or Zoya.</p>
           <p>🔥 + age = fresh news. No fire = no fresh news. RVOL with ~ is estimated.</p>
         </div>
