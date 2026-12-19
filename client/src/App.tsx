@@ -115,8 +115,8 @@ function BusinessBadge({ row, mode = "list1" }: { row: Row; mode?: BadgeMode }) 
   return <span className={`${base} bg-[var(--warn-bg)] text-[var(--warn)] ring-[var(--warn)]/30`} title={row.businessReason}><CircleHelp size={11} strokeWidth={2.75} aria-hidden /> CHECK BUSINESS</span>;
 }
 
-/* Tiny status pill for the Top Gainers (all) list only — one label per
-   row, priority from statusLabelKind. Same badge-3d pill family as
+/* Tiny status pill beside the ticker in every list view — one label
+   per row, priority from statusLabelKind. Same badge-3d pill family as
    BusinessBadge, one size smaller. */
 function StatusLabel({ row }: { row: Row }) {
   const base = "badge-3d inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wide ring-1 ring-inset";
@@ -124,11 +124,11 @@ function StatusLabel({ row }: { row: Row }) {
     case "halal":
       return <span className={`${base} bg-[var(--halal-bg)] text-[var(--accent)] ring-[var(--accent)]/30`} title={row.list2Reason}><ShieldCheck size={10} strokeWidth={2.75} aria-hidden /> halal</span>;
     case "clean":
-      return <span className={`${base} bg-[var(--warn-bg)] text-[var(--warn)] ring-[var(--warn)]/30`} title={row.businessReason}><ShieldCheck size={10} strokeWidth={2.75} aria-hidden /> business clean</span>;
+      return <span className={`${base} bg-[var(--warn-bg)] text-[var(--warn)] ring-[var(--warn)]/30`} title={row.businessReason}><ShieldCheck size={10} strokeWidth={2.75} aria-hidden /> clean</span>;
     case "haram":
       return <span className={`${base} bg-[var(--loss-bg)] text-[var(--loss)] ring-[var(--loss)]/30`} title={row.businessStatus === "haram" ? row.businessReason : row.list2Reason}><ShieldX size={10} strokeWidth={2.75} aria-hidden /> haram</span>;
-    case "check":
-      return <span className={`${base} bg-[var(--surface2)] text-[var(--dim)] ring-white/10`} title={row.businessReason}><CircleHelp size={10} strokeWidth={2.75} aria-hidden /> check</span>;
+    case "unknown":
+      return <span className={`${base} bg-[var(--surface2)] text-[var(--dim)] ring-white/10`} title={row.businessReason}><CircleHelp size={10} strokeWidth={2.75} aria-hidden /> unknown</span>;
   }
 }
 
@@ -151,9 +151,9 @@ function PctPill({ pct }: { pct: number }) {
 }
 
 /* One line, NO headline text ever. Memoized + structural sharing. */
-const StockRow = memo(function StockRow({ row, rank, onOpen, onStar, showBadge, showStatusLabel, mode }: {
+const StockRow = memo(function StockRow({ row, rank, onOpen, onStar, showBadge, mode }: {
   row: Row; rank: number; onOpen: (t: string) => void; onStar: (t: string) => void;
-  showBadge?: boolean; showStatusLabel?: boolean; mode?: BadgeMode;
+  showBadge?: boolean; mode?: BadgeMode;
 }) {
   const fresh = isFreshNews(row, Date.now());
   return (
@@ -163,7 +163,7 @@ const StockRow = memo(function StockRow({ row, rank, onOpen, onStar, showBadge, 
         <span className="mts-symbol">
           <span className="num text-[15px] font-bold tracking-tight">{row.ticker}</span>
           {row.displayCountry ? <span className="text-[11px] font-semibold text-[var(--dim)]">{row.displayCountry}</span> : null}
-          {showStatusLabel && <StatusLabel row={row} />}
+          <StatusLabel row={row} />
           {fresh && <FireBadge newsAt={row.newsAt} />}
           {showBadge && <BusinessBadge row={row} mode={mode} />}
           <span className="mts-name">{row.name}</span>
@@ -879,7 +879,7 @@ export function App() {
         </div>
         <div className="mts-list">
         {shownMain.map((r, i) => (
-          <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} showBadge={cardGroup === "filtered"} showStatusLabel={cardGroup === "all"} mode={badgeMode} />
+          <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} showBadge={cardGroup === "filtered"} mode={badgeMode} />
         ))}
         </div>
         {data && shownMain.length === 0 && (
