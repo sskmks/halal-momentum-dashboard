@@ -3,6 +3,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { Gate } from "./Paywall";
+import { AskMts } from "./AskMts";
 import "./theme.css";
 
 // Standard React Query client (replaces the Muse spaceQueryClient).
@@ -30,6 +31,9 @@ createRoot(rootEl).render(
         <Gate>
           <App />
         </Gate>
+        {/* Ask MTS sits OUTSIDE the paywall Gate: visitors who have
+            not subscribed yet can still ask basic questions. */}
+        <AskMts />
       </div>
     </QueryClientProvider>
   </StrictMode>,
