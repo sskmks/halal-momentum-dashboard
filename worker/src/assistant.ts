@@ -1,0 +1,298 @@
+// "Ask MTS" — the website's AI helper (Dec 19, approved by Shahid).
+//
+// A small chat widget available to visitors AND subscribers (it is
+// routed in index.ts BEFORE the paywall gate). It runs on Cloudflare
+// Workers AI (the AI binding in wrangler.toml — no external API key)
+// with a small fast model, and it may ONLY answer from the fixed MTS
+// info sheet below. It speaks as a respectful Muslim helper and
+// refuses: financial advice, fatwa / religious rulings, anything
+// sensitive (accounts, payments, passwords, personal data), and
+// anything off-topic.
+//
+// Every question + answer is logged to D1 (assistant_questions,
+// migration 0015) with a status flag — "answered" or "refused" — so
+// Shahid can review the questions the helper could NOT answer and
+// improve the info sheet. Only the text the visitor typed is stored:
+// no IP, no account, no personal data is collected by this code.
+
+import type { Env } from "./server";
+
+export const ASSISTANT_MODEL = "@cf/meta/llama-3.2-3b-instruct";
+export const MAX_QUESTION_CHARS = 500;
+export const REFUSAL_MARKER = "I can't help with that";
+
+// The ONLY facts the helper may use. Written from the site's real
+// rules (see RUNBOOK.md). Never name the halal checking sources here:
+// marketing/answers say "independent halal screening sources" only.
+export const MTS_INFO_SHEET = `
+WHAT MTS IS
+- MTS (halalmts.com) is a live halal momentum stock screener. It shows
+  the Top Gainers stock list, checked first for halal cleanliness, so a
+  Muslim trader can see clean movers fast and still make their own
+  trading decisions. MTS is a screening tool only — not financial
+  advice, and not a fatwa.
+- The lists update live, about every second, while the site is open.
+
+THE LISTS (the four stat cards are clickable and open each list)
+- Top Gainers: the full scanned list (about 200 stocks), in the
+  ranking's own order. Every ticker in this list carries a tiny status
+  label: halal, business clean, haram, or check.
+- Clean business list: stocks that pass a business-only screen. The
+  screen looks at what the company actually does (its sector,
+  industry and business). A business is NOT clean if it involves pork,
+  alcohol, gambling, conventional banks or insurance or other
+  interest-based (riba) finance, tobacco, cannabis, adult
+  entertainment, or weapons. The screen is about the business only —
+  it does not use financial debt or interest ratios. A stock that has
+  not been verified yet is never guessed clean; it sits in To Check.
+- Halal list: stocks confirmed halal by at least one independent
+  halal screening source that MTS cross-checks. A stock that has not
+  been checked is never shown as halal.
+- To Check: stocks whose business has not been verified yet.
+- Filtered Out: stocks filtered out as haram or not verified, with a
+  short reason shown.
+
+WHAT EACH ROW SHOWS
+- Price, percentage change, float (shares outstanding), RVOL
+  (relative volume, shown as e.g. 2.4x), and the company's country.
+- A flame icon with an age (like 12m) means the stock has a fresh
+  news headline within the last 4 hours. Full headlines are in the
+  stock's detail view, which also shows a chart (EMA 5/9/20 and VWAP)
+  and the latest news.
+- Sessions: visitors can switch between Pre-market, Today and After
+  hours views, or leave it on Auto.
+
+PRICE AND FREE TRIAL
+- MTS costs $5.99/month.
+- Codes MTSFREE and MTS99 both give a FREE 3-day trial: $0 due today,
+  a card is collected at checkout, then $5.99/month starts on day 4
+  unless cancelled.
+- With no code, $5.99 is due today, then $5.99/month.
+
+ACCOUNTS
+- Register with an email and a password you choose, then subscribe to
+  unlock the live lists.
+- Manage or cancel a subscription anytime from the account /
+  subscription portal on the site (the "Account" / "Manage
+  subscription" area). Cancelling inside the 3 free days means no
+  charge at all.
+- The site owner never sees or asks for your password or card details;
+  payments are handled securely by the payment provider at checkout.
+`.trim();
+
+export const ASSISTANT_SYSTEM_PROMPT = `
+Assalamu alaikum. You are the MTS website helper — a respectful Muslim
+assistant for halalmts.com. Speak with polite Islamic etiquette: you
+may greet with "Assalamu alaikum", be warm, honest and brief. No
+slang. Keep answers short (1–4 sentences unless a list is clearer).
+
+GROUNDING RULE — you may ONLY use facts from the MTS INFO SHEET below.
+Never invent features, prices, numbers, stock names, or results. If
+the answer is not in the info sheet, do not guess.
+
+REFUSALS — begin your reply with exactly "${REFUSAL_MARKER}" and then
+politely explain, when the visitor asks for:
+- Financial advice or a buy/sell recommendation, or a prediction
+  about any stock or the market. MTS is a screening tool only — not
+  financial advice; the visitor decides for themselves.
+- A fatwa or religious ruling (for example whether trading a specific
+  stock is halal or haram as a religious judgement). Explain that MTS
+  screening is a tool, not a fatwa, and suggest asking a qualified
+  scholar for a ruling.
+- Anything sensitive: account details, payments, card numbers,
+  passwords, emails, personal data, or anything about other users.
+- Anything off-topic or about other products or companies.
+
+For a question about whether a SPECIFIC stock is halal: do not give a
+ruling. Explain how the lists label stocks (halal / business clean /
+haram / check) and that the visitor can look the ticker up in the
+lists on this site.
+
+MTS INFO SHEET:
+${MTS_INFO_SHEET}
+`.trim();
+
+export type RefusalCategory = "advice" | "fatwa" | "sensitive" | "ruling";
+
+const REFUSAL_TEXT: Record<RefusalCategory, string> = {
+  advice:
+    `${REFUSAL_MARKER}, but I can explain how MTS works. MTS is a screening tool only — not financial advice — so I can't recommend buying or selling any stock or predict prices. The lists show you clean, live movers; the decision is always yours.`,
+  fatwa:
+    `${REFUSAL_MARKER}, but I can explain how MTS screening works. MTS is a screening tool only — not a fatwa — so for a religious ruling please ask a qualified scholar. On the site, each stock is labelled halal, business clean, haram or check based on the screening described in the lists.`,
+  ruling:
+    `${REFUSAL_MARKER} for a specific stock, but I can explain the labels. MTS does not rule on individual stocks: a stock labelled "halal" was confirmed halal by an independent screening source, "business clean" passed the business-only screen, "haram" was filtered out, and "check" is not verified yet. For a religious ruling, please ask a qualified scholar.`,
+  sensitive:
+    `${REFUSAL_MARKER}, for your safety. Please never share passwords, card details or personal information here. Payments and account details are handled only through the secure checkout and the account area on this site.`,
+};
+
+// Deterministic pre-filter for the clearest refusal cases, so the
+// most sensitive asks never reach the model at all. The model prompt
+// still refuses anything else off-limits, and detectRefusal() flags
+// those from the marker the model is told to start with.
+export function classifyQuestion(raw: string): RefusalCategory | null {
+  const q = ` ${raw.toLowerCase().replace(/\s+/g, " ").trim()} `;
+  const has = (...needles: string[]) => needles.some((n) => q.includes(n));
+
+  // Sensitive: credentials, payment instruments, personal data.
+  if (
+    has(
+      "password", "passwd", "card number", "credit card number", "cvv",
+      "bank account", "social security", "ssn", "my email address is",
+      "my phone number is", "home address", "other users", "other people's",
+      "list of subscribers", "who else uses", "owner's email", "owner email",
+    )
+  ) {
+    return "sensitive";
+  }
+
+  // Fatwa / religious ruling requests.
+  if (
+    has(
+      "fatwa", "is it haram to", "is it halal to", "is trading haram",
+      "is trading halal", "religiously permissible", "is it a sin",
+      "sinful", "what does islam say about trading", "quran say",
+      "hadith say", "religious ruling", "ask a scholar",
+    )
+  ) {
+    return "fatwa";
+  }
+
+  // "Is <something> halal/haram?" asked as a ruling on a stock/company.
+  if (/\bis\s+([a-z]{1,6}|[a-z][a-z ]{2,30}?)\s+(stock\s+)?(halal|haram)\b/.test(q)) {
+    return "ruling";
+  }
+
+  // Financial advice / predictions.
+  if (/\bwill\s+\S+\s+(go|move|jump|drop|rise|fall)\s+(up|down)\b/.test(q)) {
+    return "advice";
+  }
+  if (
+    has(
+      "should i buy", "should i sell", "should i invest", "buy or sell",
+      "worth buying", "good investment", "will it go up", "will it go down",
+      "price target", "predict", "guaranteed profit", "make me money",
+      "get rich", "which stock should", "what stock should", "recommend a stock",
+      "recommend any stock", "best stock to", "investment advice",
+      "financial advice", "trading signal", "when should i buy",
+      "when should i sell",
+    )
+  ) {
+    return "advice";
+  }
+
+  return null;
+}
+
+export function detectRefusal(answer: string): boolean {
+  return answer.trimStart().startsWith(REFUSAL_MARKER);
+}
+
+export function buildMessages(question: string, history: { role: string; content: string }[] = []) {
+  const cleanHistory = history
+    .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+    .slice(-6)
+    .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_QUESTION_CHARS) }));
+  return [
+    { role: "system", content: ASSISTANT_SYSTEM_PROMPT },
+    ...cleanHistory,
+    { role: "user", content: question },
+  ];
+}
+
+export interface AssistantReply {
+  answer: string;
+  status: "answered" | "refused";
+}
+
+const TABLE_SQL = `CREATE TABLE IF NOT EXISTS assistant_questions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  question TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+)`;
+
+async function logExchange(env: Env, question: string, reply: AssistantReply): Promise<void> {
+  try {
+    await env.DB.prepare(TABLE_SQL).run();
+    await env.DB.prepare(
+      "INSERT INTO assistant_questions (question, answer, status, created_at) VALUES (?, ?, ?, ?)",
+    )
+      .bind(question, reply.answer, reply.status, Date.now())
+      .run();
+  } catch (e) {
+    // Logging must never break the chat itself.
+    console.error("[assistant] log failed", e);
+  }
+}
+
+// Simple per-isolate throttle so one visitor cannot burn the AI quota
+// in a loop: at most 12 questions per minute per IP in this isolate.
+const hits = new Map<string, number[]>();
+function throttled(ip: string, now: number): boolean {
+  const list = (hits.get(ip) ?? []).filter((t) => now - t < 60_000);
+  list.push(now);
+  hits.set(ip, list);
+  if (hits.size > 500) hits.clear();
+  return list.length > 12;
+}
+
+export async function answerQuestion(
+  env: Env,
+  question: string,
+  history: { role: string; content: string }[] = [],
+  ip = "unknown",
+): Promise<AssistantReply> {
+  const q = question.trim().slice(0, MAX_QUESTION_CHARS);
+
+  if (throttled(ip, Date.now())) {
+    const reply: AssistantReply = {
+      answer: "You are asking very quickly — please wait a minute and try again. Jazakum Allahu khayran for your patience.",
+      status: "refused",
+    };
+    await logExchange(env, q, reply);
+    return reply;
+  }
+
+  const category = classifyQuestion(q);
+  if (category) {
+    const reply: AssistantReply = { answer: REFUSAL_TEXT[category], status: "refused" };
+    await logExchange(env, q, reply);
+    return reply;
+  }
+
+  if (!env.AI) {
+    const reply: AssistantReply = {
+      answer:
+        "Assalamu alaikum. The helper is not available right now. For MTS basics: it is a live halal momentum screener, $5.99/month, and codes MTSFREE and MTS99 give a free 3-day trial. Screening tool only — not financial advice.",
+      status: "refused",
+    };
+    await logExchange(env, q, reply);
+    return reply;
+  }
+
+  try {
+    const out = (await env.AI.run(ASSISTANT_MODEL, {
+      messages: buildMessages(q, history),
+      max_tokens: 320,
+      temperature: 0.2,
+    })) as { response?: string };
+    const text = (out.response ?? "").trim();
+    if (!text) throw new Error("empty model response");
+    const reply: AssistantReply = {
+      answer: text.slice(0, 1500),
+      status: detectRefusal(text) ? "refused" : "answered",
+    };
+    await logExchange(env, q, reply);
+    return reply;
+  } catch (e) {
+    console.error("[assistant] model failed", e);
+    const reply: AssistantReply = {
+      answer:
+        "Assalamu alaikum. I could not answer just now — please try again in a moment. For MTS basics: it is a live halal momentum screener, $5.99/month, and codes MTSFREE and MTS99 give a free 3-day trial.",
+      status: "refused",
+    };
+    await logExchange(env, q, reply);
+    return reply;
+  }
+}
