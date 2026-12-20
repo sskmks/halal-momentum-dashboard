@@ -42,8 +42,10 @@ export const MAX_QUESTION_CHARS = 500;
 export const REFUSAL_MARKER = "I can't help with that";
 
 // The ONLY facts the helper may use. Written from the site's real
-// rules (see RUNBOOK.md). Never name the halal checking sources here:
-// marketing/answers say "independent halal screening sources" only.
+// rules (see RUNBOOK.md). The halal checking sources ARE named here
+// (authorized Dec 20): the names MX, Musaffa and Zoya are printed on
+// the site's own halal tab ("MX • Musaffa • Zoya Verified"), and the
+// helper must define them correctly instead of hallucinating.
 // The sheet is assembled from a shared head plus a price/accounts
 // tail that depends on the mode: MTS_INFO_SHEET (paid) is the
 // default export; infoSheet(true) returns the free-mode sheet.
@@ -68,9 +70,22 @@ THE LISTS (the four stat cards are clickable and open each list)
   entertainment, or weapons. The screen is about the business only —
   it does not use financial debt or interest ratios. A stock that has
   not been verified yet is never guessed clean; it sits in To Check.
-- Halal list: stocks confirmed halal by at least one independent
-  halal screening source that MTS cross-checks. A stock that has not
-  been checked is never shown as halal.
+- Halal list: stocks confirmed halal by at least one of the three
+  halal screening sources MTS cross-checks — MX (Muslim Xchange),
+  Musaffa, and Zoya. A stock that has not been checked is never shown
+  as halal.
+
+THE NAMES ON THE HALAL TAB
+- MX (Muslim Xchange, muslimxchange.com): a halal stock screening
+  service.
+- Musaffa (musaffa.com): a halal stock screening service.
+- Zoya (zoya.finance): a halal / Shariah stock screening service.
+  Zoya is spelled Z-O-Y-A. Zoya is NOT Zawya — Zawya is a different
+  company and is not a source MTS uses. Never say or suggest Zawya,
+  and never correct a visitor who says Zoya: Zoya is a real halal
+  screener and one of the three sources MTS uses.
+- A stock is shown as halal when at least one of MX (Muslim
+  Xchange), Musaffa, or Zoya confirms it halal.
 - To Check: stocks whose business has not been verified yet.
 - Filtered Out: stocks filtered out as haram or not verified, with a
   short reason shown.
@@ -207,10 +222,83 @@ const REFUSAL_TEXT: Record<RefusalCategory, string> = {
   fatwa:
     `${REFUSAL_MARKER}, but I can explain how MTS screening works. MTS is a screening tool only — not a fatwa — so for a religious ruling please ask a qualified scholar. On the site, each stock is labelled halal, business clean, haram or check based on the screening described in the lists.`,
   ruling:
-    `${REFUSAL_MARKER} for a specific stock, but I can explain the labels. MTS does not rule on individual stocks: a stock labelled "halal" was confirmed halal by an independent screening source, "business clean" passed the business-only screen, "haram" was filtered out, and "check" is not verified yet. For a religious ruling, please ask a qualified scholar.`,
+    `${REFUSAL_MARKER} for a specific stock, but I can explain the labels. MTS does not rule on individual stocks: a stock labelled "halal" was confirmed halal by at least one of MX (Muslim Xchange), Musaffa, or Zoya, "business clean" passed the business-only screen, "haram" was filtered out, and "check" is not verified yet. For a religious ruling, please ask a qualified scholar.`,
   sensitive:
     `${REFUSAL_MARKER}, for your safety. Please never share passwords, card details or personal information here. Payments and account details are handled only through the secure checkout and the account area on this site.`,
 };
+
+// --- Deterministic grounded answers (Dec 20, Zoya fix) ---
+// For the most common basic questions the answer is fixed here and
+// never reaches the model, so it cannot be hallucinated. This was
+// added after Ask MTS wrongly "corrected" Zoya to Zawya live.
+export const ZOYA_ANSWER =
+  "Zoya is a halal stock screening service (zoya.finance) — spelled Z-O-Y-A, not Zawya. It is one of the three sources MTS cross-checks for the Halal list: MX (Muslim Xchange), Musaffa, and Zoya. A stock is shown as halal when at least one of them confirms it halal.";
+export const MUSAFFA_ANSWER =
+  "Musaffa is a halal stock screening service (musaffa.com). It is one of the three sources MTS cross-checks for the Halal list: MX (Muslim Xchange), Musaffa, and Zoya. A stock is shown as halal when at least one of them confirms it halal.";
+export const MX_ANSWER =
+  "MX is Muslim Xchange (muslimxchange.com), a halal stock screening service. It is one of the three sources MTS cross-checks for the Halal list: MX (Muslim Xchange), Musaffa, and Zoya. A stock is shown as halal when at least one of them confirms it halal.";
+export const SOURCES_ANSWER =
+  "MTS cross-checks three halal screening sources for the Halal list: MX (Muslim Xchange), Musaffa, and Zoya. A stock is shown as halal when at least one of them confirms it halal; a stock that has not been checked is never shown as halal.";
+
+export function deterministicAnswer(raw: string, freeMode = false): string | null {
+  const q = ` ${raw.toLowerCase().replace(/\s+/g, " ").trim()} `;
+  const has = (...needles: string[]) => needles.some((n) => q.includes(n));
+
+  // Sources — checked first so the screenshot questions never reach
+  // the model. Zawya mentions get the Zoya correction too.
+  if (has("zoya", "zawya")) return ZOYA_ANSWER;
+  if (has("musaffa")) return MUSAFFA_ANSWER;
+  if (has("muslim xchange") || /\bmx\b/.test(q)) return MX_ANSWER;
+  if (
+    has(
+      "what source", "which source", "what sources", "which sources",
+      "where do you check", "where does mts check", "who checks",
+      "who check", "cross-check", "cross check", "screening source",
+    )
+  ) {
+    return SOURCES_ANSWER;
+  }
+
+  // Price — exact wording for the current mode.
+  if (has("price", "cost", "how much", "pay for", "is mts free", "is it free", "how do i subscribe", "how to subscribe", "try mts", "try it")) {
+    return freeMode
+      ? "MTS is free right now — create a free account and sign in; no card, no payment."
+      : "MTS is free for the first 3 days with code MTSFREE or MTS99, then $5.99/month. The free trial means $0 due today, a card is collected at checkout, then $5.99/month starts on day 4 unless cancelled.";
+  }
+
+  // Clean business vs halal.
+  if (has("difference") && has("clean", "halal")) {
+    return "Clean business means a stock passed MTS's business-only screen — what the company does involves no pork, alcohol, gambling, riba-based finance, tobacco, cannabis, adult entertainment, or weapons, and no financial ratios are used. Halal means at least one of MX (Muslim Xchange), Musaffa, or Zoya confirmed the stock halal.";
+  }
+  if (has("clean business")) {
+    return "The Clean Business list shows stocks that pass a business-only screen: what the company actually does (its sector, industry and business) must involve no pork, alcohol, gambling, conventional banks or insurance or other riba-based finance, tobacco, cannabis, adult entertainment, or weapons. The screen does not use financial debt or interest ratios, and a stock that has not been verified yet is never guessed clean — it sits in To Check.";
+  }
+  if (has("halal list", "how does the halal", "how is halal", "how do you check halal")) {
+    return SOURCES_ANSWER;
+  }
+
+  // Flame / fresh news.
+  if (has("flame", "fire icon", "fire mean", "flame icon")) {
+    return "A flame icon with an age (like 12m) means the stock has a fresh news headline within the last 4 hours. The full headline is in the stock's detail view.";
+  }
+
+  // To Check / Filtered Out.
+  if (has("to check", "filtered out")) {
+    return "To Check means the stock's business has not been verified yet — it is never guessed clean or halal. Filtered Out means the stock was filtered out as haram or not verified, with a short reason shown.";
+  }
+
+  // Sessions.
+  if (has("pre-market", "premarket", "pre market", "after hours", "session", "auto mode")) {
+    return "Visitors can switch between Pre-market, Today and After hours views, or leave it on Auto. The lists update live, about every second, while the site is open.";
+  }
+
+  // What MTS is.
+  if (has("what is mts", "what does mts do", "about mts", "what is this site")) {
+    return "MTS (halalmts.com) is a live halal momentum stock screener. It shows the Top Gainers stock list, checked first for halal cleanliness, so a Muslim trader can see clean movers fast and still make their own trading decisions. MTS is a screening tool only — not financial advice, and not a fatwa.";
+  }
+
+  return null;
+}
 
 // Deterministic pre-filter for the clearest refusal cases, so the
 // most sensitive asks never reach the model at all. The model prompt
@@ -348,6 +436,20 @@ export function finalizeModelReply(
   options: { isFirstReply?: boolean } = {},
 ): AssistantReply {
   const isFirstReply = options.isFirstReply ?? true;
+  // Safety net for the Zoya hallucination (live Dec 20): any model
+  // reply that mentions Zawya, or claims Zoya is not found / not a
+  // reputable screening source, is replaced wholesale with the
+  // correct deterministic answer so it can never reach a visitor.
+  {
+    const rawLower = raw.toLowerCase();
+    const zoyaDenied =
+      rawLower.includes("zoya") &&
+      /(not|n't|no)\b[^.]{0,80}(reputable|found|information|screening source|halal screen)/.test(rawLower);
+    if (/\bzawya\b/i.test(raw) || zoyaDenied) {
+      const prefix = isFirstReply ? "Assalamu alaikum. " : "";
+      return { answer: (prefix + ZOYA_ANSWER).slice(0, 1500), status: "answered" };
+    }
+  }
   // Safety net for the greeting rule: on a non-first reply, a leading
   // "Assalamu alaikum…" greeting sentence is stripped BEFORE the
   // refusal-marker logic runs, so an answered reply loses only the
@@ -463,6 +565,13 @@ export async function answerQuestion(
   const category = classifyQuestion(q);
   if (category) {
     const reply: AssistantReply = { answer: REFUSAL_TEXT[category], status: "refused" };
+    await logExchange(env, q, reply);
+    return reply;
+  }
+
+  const grounded = deterministicAnswer(q, freeMode);
+  if (grounded) {
+    const reply: AssistantReply = { answer: greetingPrefix + grounded, status: "answered" };
     await logExchange(env, q, reply);
     return reply;
   }
