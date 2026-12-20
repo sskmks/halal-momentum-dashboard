@@ -84,9 +84,13 @@ gone. Check the deployed version's bindings instead.
   loses the `[ai]` binding, the helper falls back to a canned basics
   answer instead of erroring.
 - Grounding/refusals live in `worker/src/assistant.ts`: answers come
-  only from the embedded MTS info sheet (never name the halal checking
-  sources in answers); advice / fatwa / sensitive / off-topic asks are
-  refused.
+  only from the embedded MTS info sheet; advice / fatwa / sensitive /
+  off-topic asks are refused. Dec 20 (Shahid-approved): the sheet and
+  deterministic answers DO name the halal sources printed on the
+  site's halal tab — MX (Muslim Xchange), Musaffa, and Zoya
+  (zoya.finance, NOT Zawya) — and source questions are answered
+  deterministically before the model, with a safety net that
+  replaces any Zawya hallucination.
 - Every exchange is logged to D1 table `assistant_questions`
   (migration `0015_assistant_questions`) with status `answered` or
   `refused`. To review unanswered questions, pull:
