@@ -1,7 +1,9 @@
 // "Ask MTS" helper: grounding + refusal logic (worker/src/assistant.ts).
 // The model itself is not called here — these tests pin the parts that
-// must never drift: the info sheet's facts, the ban on naming the
-// halal checking sources, the deterministic refusal pre-filter, and
+// must never drift: the info sheet's facts, the correct naming of the
+// halal checking sources (MX / Musaffa / Zoya — Dec 20 fix, the names
+// are printed on the site's own halal tab), the deterministic
+// grounded answers, the deterministic refusal pre-filter, and
 // the refusal-marker detection used for the D1 answered/refused flag.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -12,10 +14,15 @@ import {
   ASSISTANT_SYSTEM_PROMPT_FREE,
   MTS_INFO_SHEET,
   MTS_INFO_SHEET_FREE,
+  MX_ANSWER,
+  MUSAFFA_ANSWER,
   REFUSAL_MARKER,
+  SOURCES_ANSWER,
+  ZOYA_ANSWER,
   buildMessages,
   classifyQuestion,
   detectRefusal,
+  deterministicAnswer,
   finalizeModelReply,
   greetingInstruction,
   hasPriorAssistantMessage,
@@ -38,12 +45,71 @@ test("info sheet carries the current pricing and trial facts", () => {
   assert.match(MTS_INFO_SHEET, /does not use financial debt or interest ratios/);
 });
 
-test("answers never name the halal checking sources", () => {
-  const banned = [/musaffa/i, /zoya/i, /muslim xchange/i, /\bMX\b/];
-  for (const re of banned) {
-    assert.doesNotMatch(MTS_INFO_SHEET, re);
-    assert.doesNotMatch(ASSISTANT_SYSTEM_PROMPT, re);
+test("sheet and prompt define Zoya, Musaffa and MX correctly (never Zawya as a source)", () => {
+  for (const text of [MTS_INFO_SHEET, ASSISTANT_SYSTEM_PROMPT, MTS_INFO_SHEET_FREE, ASSISTANT_SYSTEM_PROMPT_FREE]) {
+    assert.match(text, /MX \(Muslim Xchange\)/);
+    assert.match(text, /Musaffa/);
+    assert.match(text, /Zoya \(zoya\.finance\)/);
+    assert.match(text, /Z-O-Y-A/);
+    assert.match(text, /at least one of (the three|MX)/);
+    // Zawya may only appear in corrections, never as a source.
+    assert.match(text, /NOT Zawya/);
+    assert.doesNotMatch(text, /Zawya is a (well-known|halal)/i);
+    assert.doesNotMatch(text, /meant\s+"?Zawya/i);
   }
+  assert.match(ZOYA_ANSWER, /not Zawya/);
+  assert.match(ZOYA_ANSWER, /MX \(Muslim Xchange\), Musaffa, and Zoya/);
+  assert.match(MUSAFFA_ANSWER, /musaffa\.com/);
+  assert.match(MX_ANSWER, /muslimxchange\.com/);
+  assert.match(SOURCES_ANSWER, /at least one of them confirms it halal/);
+});
+
+test("deterministic source answers cover the screenshot questions", () => {
+  assert.equal(deterministicAnswer("U mean zoya"), ZOYA_ANSWER);
+  assert.equal(deterministicAnswer("What is zoya then I see it here"), ZOYA_ANSWER);
+  assert.equal(deterministicAnswer("What is Musaffa?"), MUSAFFA_ANSWER);
+  assert.equal(deterministicAnswer("What is MX?"), MX_ANSWER);
+  assert.equal(deterministicAnswer("What is Muslim Xchange?"), MX_ANSWER);
+  assert.equal(deterministicAnswer("Where do you check halal?"), SOURCES_ANSWER);
+  assert.equal(deterministicAnswer("What sources do you use?"), SOURCES_ANSWER);
+  // A Zawya mention is corrected to the Zoya answer, never echoed.
+  assert.equal(deterministicAnswer("Is it Zawya?"), ZOYA_ANSWER);
+  assert.doesNotMatch(deterministicAnswer("U mean zoya") ?? "", /well-known provider of Islamic finance news/i);
+});
+
+test("deterministic answers cover other grounded basics, in the current mode", () => {
+  assert.match(deterministicAnswer("What is MTS?") ?? "", /live halal momentum stock screener/);
+  assert.match(deterministicAnswer("What is clean business?") ?? "", /business-only screen/);
+  assert.match(deterministicAnswer("What is the difference between clean business and halal?") ?? "", /Musaffa, or Zoya/);
+  assert.match(deterministicAnswer("What does the flame icon mean?") ?? "", /fresh news headline within the last 4 hours/);
+  assert.match(deterministicAnswer("What does To Check mean?") ?? "", /not been verified yet/);
+  assert.match(deterministicAnswer("What are the sessions?") ?? "", /Pre-market, Today and After hours/);
+  // Price follows the mode: free wording in free mode, trial form in paid mode.
+  assert.equal(
+    deterministicAnswer("How much does MTS cost?", true),
+    "MTS is free right now — create a free account and sign in; no card, no payment.",
+  );
+  assert.match(deterministicAnswer("How much does MTS cost?", false) ?? "", /free for the first 3 days with code MTSFREE or MTS99, then \$5\.99\/month/);
+  // Unrelated questions are left to the model / refusals.
+  assert.equal(deterministicAnswer("How do I cancel my subscription?"), null);
+});
+
+test("finalizeModelReply replaces a Zawya hallucination with the Zoya answer", () => {
+  const hallucinated = finalizeModelReply(
+    'I think you meant "Zawya", not "Zoya". Zawya is a well-known provider of Islamic finance news, research, and data, and they are one of the sources MTS uses to verify the halal status of stocks.',
+    { isFirstReply: false },
+  );
+  assert.equal(hallucinated.status, "answered");
+  assert.equal(hallucinated.answer, ZOYA_ANSWER);
+  const denied = finalizeModelReply(
+    "I couldn't find any information on \"Zoya\" being a reputable source for Islamic finance news or halal screening.",
+    { isFirstReply: false },
+  );
+  assert.equal(denied.status, "answered");
+  assert.equal(denied.answer, ZOYA_ANSWER);
+  // First reply keeps exactly one greeting in front of the correction.
+  const first = finalizeModelReply('You meant "Zawya", not "Zoya".', { isFirstReply: true });
+  assert.equal(first.answer, `Assalamu alaikum. ${ZOYA_ANSWER}`);
 });
 
 test("system prompt enforces etiquette, grounding and the refusal marker", () => {
@@ -142,11 +208,9 @@ test("free mode: sheet and prompt say free-with-sign-in, never the paid claims",
   for (const word of ["pork", "alcohol", "gambling", "riba", "tobacco", "cannabis", "weapons"]) {
     assert.match(MTS_INFO_SHEET_FREE.toLowerCase(), new RegExp(word));
   }
-  // The source-name ban holds in free mode too.
-  for (const re of [/musaffa/i, /zoya/i, /muslim xchange/i, /\bMX\b/]) {
-    assert.doesNotMatch(MTS_INFO_SHEET_FREE, re);
-    assert.doesNotMatch(ASSISTANT_SYSTEM_PROMPT_FREE, re);
-  }
+  // The source names are defined the same in free mode (Dec 20 fix).
+  assert.match(MTS_INFO_SHEET_FREE, /Zoya \(zoya\.finance\)/);
+  assert.match(ASSISTANT_SYSTEM_PROMPT_FREE, /Musaffa/);
 });
 
 test("mode selectors: free flag swaps sheet/prompt, default stays paid", () => {
