@@ -8,7 +8,7 @@ import {
 import { api, type ApiResponse } from "./api";
 import { ChartPanel } from "./ChartPanel";
 import { groupRows, statusLabelKind, type CardGroup } from "./groups";
-import { highMomentumRows, momentumSideRows, type MomentumSide } from "./momentum";
+import { momentumSideRows, type MomentumSide } from "./momentum";
 import { SocialLinks } from "./SocialLinks";
 import type { ScanRow, SessionKind, SheetTick } from "./types";
 
@@ -818,7 +818,6 @@ export function App() {
   // rows, then the active side's rule. Derived from `rows`, which
   // changes on every tick paint, so the 4-hour news window and the
   // live RVOL re-check with the feed — no extra fetch.
-  const hmAll = useMemo(() => highMomentumRows(rows), [rows]);
   const hmSideList = useMemo(() => momentumSideRows(rows, hmSide), [rows, hmSide]);
   const hmShown = hmSideList.filter((r) => matches(r.ticker, r.name));
   const hmCleanCount = useMemo(() => momentumSideRows(rows, "clean").length, [rows]);
@@ -926,10 +925,9 @@ export function App() {
   /* High Momentum view (Dec 21): same rows, same row rendering and
      detail sheet as the lists — only the membership changes (all
      five rules + the active side's rule, see momentum.ts). */
-  const hmStats: { label: string; value: number; sub: string; color: string; glow: string; icon: ReactNode }[] = [
-    { label: "Pass all 5 rules", value: hmAll.length, sub: "$1–$25 · 10%+ · RVOL 5×+", color: "#ffb03a", glow: "rgba(255,150,60,0.6)", icon: <Flame size={13} aria-hidden /> },
-    { label: "Clean business side", value: hmCleanCount, sub: "business-clean + all 5", color: "#f7b955", glow: "rgba(247,185,85,0.6)", icon: <ShieldCheck size={13} aria-hidden /> },
-    { label: "Halal side", value: hmHalalCount, sub: "MX / Musaffa / Zoya + all 5", color: "var(--accent)", glow: "rgba(0,214,150,0.65)", icon: <BadgeCheck size={13} aria-hidden /> },
+  const hmStats: { side: "clean" | "halal"; label: string; value: number; sub: string; color: string; glow: string; icon: ReactNode }[] = [
+    { side: "clean", label: "Clean business side", value: hmCleanCount, sub: "business-clean + all 5", color: "#f7b955", glow: "rgba(247,185,85,0.6)", icon: <ShieldCheck size={13} aria-hidden /> },
+    { side: "halal", label: "Halal side", value: hmHalalCount, sub: "MX / Musaffa / Zoya + all 5", color: "var(--accent)", glow: "rgba(0,214,150,0.65)", icon: <BadgeCheck size={13} aria-hidden /> },
   ];
   const hmSection = (
     <section aria-label="High Momentum" className="mt-4 min-w-0">
@@ -953,13 +951,13 @@ export function App() {
         })}
       </div>
 
-      <div className="mt-3 grid grid-cols-3 gap-2">
+      <div className="mt-3 grid grid-cols-2 gap-2">
         {hmStats.map((s) => (
-          <div key={s.label} className="stat-3d px-2.5 py-2.5 text-left" style={{ "--stat-glow": s.glow } as CSSProperties}>
+          <button key={s.label} type="button" aria-pressed={hmSide === s.side} onClick={() => setHmSide(s.side)} className="stat-3d px-2.5 py-2.5 text-left" style={{ "--stat-glow": s.glow } as CSSProperties}>
             <p className="flex items-center gap-1 text-[10px] font-bold uppercase leading-tight tracking-wider" style={{ color: s.color }}>{s.icon} {s.label}</p>
             <p className="num mt-1 text-[20px] font-bold leading-none" style={{ color: s.color }}>{s.value.toLocaleString()}</p>
             <p className="mt-1 text-[10px] leading-tight text-[var(--dim2)]">{s.sub}</p>
-          </div>
+          </button>
         ))}
       </div>
 
