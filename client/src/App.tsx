@@ -936,7 +936,7 @@ export function App() {
       {/* Side switch — same tile pattern as the main selector */}
       <div className="card-3d grid grid-cols-2 gap-2 p-2" role="group" aria-label="Choose High Momentum side">
         {([
-          { key: "clean", icon: <ShieldCheck size={15} strokeWidth={2.5} aria-hidden />, title: "clean business", sub: "Business clean · all 5 rules", color: "#f7b955", bg: "linear-gradient(180deg, rgba(247,185,85,0.22), rgba(247,185,85,0.10))", ring: "rgba(247,185,85,0.55)" },
+          { key: "clean", icon: <ShieldCheck size={15} strokeWidth={2.5} aria-hidden />, title: "clean business", sub: "Halal business · all 5 rules", color: "#f7b955", bg: "linear-gradient(180deg, rgba(247,185,85,0.22), rgba(247,185,85,0.10))", ring: "rgba(247,185,85,0.55)" },
           { key: "halal", icon: <BadgeCheck size={15} strokeWidth={2.5} aria-hidden />, title: "halal", sub: "MX • Musaffa • Zoya · all 5 rules", color: "var(--accent)", bg: "linear-gradient(180deg, rgba(18,214,154,0.22), rgba(0,192,135,0.10))", ring: "rgba(0,214,150,0.55)" },
         ] as const).map((t) => {
           const active = hmSide === t.key;
@@ -971,9 +971,6 @@ export function App() {
           {hmShown.length} shown
         </span>
       </div>
-      <p className="mt-1.5 text-[11px] leading-snug text-[var(--dim2)]">
-        All 5 must pass — price $1–$25 · +10% in every session · RVOL 5×+ · float under 20M · headline within 4 hours
-      </p>
       <div className="relative mt-2.5">
         <span className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-[var(--dim2)]" aria-hidden><Search size={16} /></span>
         <input aria-label="Search ticker or company" value={filter} onChange={(e) => setFilter(e.target.value)}
@@ -1070,7 +1067,7 @@ export function App() {
             Momentum view beside halal (Dec 21). */}
         <div className="card-3d mt-2.5 grid grid-cols-3 gap-2 p-2" role="group" aria-label="Choose which list to view">
           {([
-            { key: "list1", icon: <ShieldCheck size={15} strokeWidth={2.5} aria-hidden />, title: "clean business", sub: "Business only · all prices", color: "#f7b955", bg: "linear-gradient(180deg, rgba(247,185,85,0.22), rgba(247,185,85,0.10))", ring: "rgba(247,185,85,0.55)" },
+            { key: "list1", icon: <ShieldCheck size={15} strokeWidth={2.5} aria-hidden />, title: "clean business", sub: "Halal business · all prices", color: "#f7b955", bg: "linear-gradient(180deg, rgba(247,185,85,0.22), rgba(247,185,85,0.10))", ring: "rgba(247,185,85,0.55)" },
             { key: "list2", icon: <BadgeCheck size={15} strokeWidth={2.5} aria-hidden />, title: "halal", sub: "MX • Musaffa • Zoya Verified", color: "var(--accent)", bg: "linear-gradient(180deg, rgba(18,214,154,0.22), rgba(0,192,135,0.10))", ring: "rgba(0,214,150,0.55)" },
           ] as const).map((t) => {
             const active = !hmOpen && listMode === t.key;
@@ -1093,7 +1090,6 @@ export function App() {
             <span className="flex items-center gap-1.5 text-xs font-extrabold tracking-tight" style={{ color: "#ffb03a", opacity: hmOpen ? 1 : 0.75 }}>
               <Flame size={15} strokeWidth={2.5} aria-hidden /> High Momentum
             </span>
-            <span className="mt-0.5 block text-[10px] leading-snug text-[var(--dim)]">All 5 rules · $1–$25</span>
           </button>
         </div>
 
