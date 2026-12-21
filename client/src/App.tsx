@@ -229,32 +229,6 @@ const HeaderClock = memo(function HeaderClock({ asOf, live, backedOff, marketOpe
   );
 });
 
-function CrossCheck({ ticker }: { ticker: string }) {
-  const upper = encodeURIComponent(ticker.toUpperCase());
-  const lower = encodeURIComponent(ticker.toLowerCase());
-  const links = [
-    { name: "Musaffa", note: "AAOIFI screen", url: `https://musaffa.com/stock/${upper}/` },
-    { name: "MX", note: "Muslim Xchange", url: `https://muslimxchange.com/ticker/${lower}/` },
-    { name: "Zoya", note: "AAOIFI screen", url: `https://zoya.finance/stocks/${lower}` },
-  ];
-  return (
-    <section aria-label={`Cross-check ${ticker} halal status`} className="mt-5">
-      <h3 className="flex items-center gap-1.5 text-[13px] font-bold">
-        <ShieldCheck size={15} style={{ color: "var(--accent)" }} aria-hidden /> Cross-check this stock
-      </h3>
-      <div className="mt-2.5 grid grid-cols-3 gap-2">
-        {links.map((l) => (
-          <a key={l.name} href={l.url} target="_blank" rel="noreferrer" aria-label={`Check ${ticker} on ${l.name}`}
-            className="stat-3d flex min-h-[58px] flex-col items-center justify-center gap-0.5 px-2 py-2 text-center active:scale-[0.98]">
-            <span className="flex items-center gap-1 text-sm font-bold">{l.name}<ExternalLink size={12} className="text-[var(--dim)]" aria-hidden /></span>
-            <span className="text-[10px] font-medium leading-tight text-[var(--dim)]">{l.note}</span>
-          </a>
-        ))}
-      </div>
-    </section>
-  );
-}
-
 /* Latest news (24h only), refreshed ~3s while open. Falls back to the
    legacy single headline if the endpoint is missing (old backend). */
 function LatestNews({ ticker, fallback }: {
@@ -529,8 +503,6 @@ const DetailSheet = memo(function DetailSheet({ ticker, row, onClose, onSetBusin
             className="rounded-full border border-[var(--border)] px-4 text-sm font-medium">Reset to auto</button>
         )}
       </div>
-
-      <CrossCheck ticker={ticker} />
 
       <div className="mt-6 flex flex-col gap-2">
         <button type="button" onClick={copyAndOpenWebullApp} aria-label="Copy ticker and open in Webull App"
