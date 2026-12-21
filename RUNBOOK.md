@@ -145,6 +145,14 @@ gone. Check the deployed version's bindings instead.
   (dashboard actions, Ask MTS, sign-in preview, billing) 403s for
   them. The owner uses the site exactly as before. NOTHING is
   deleted — accounts, sessions and data are untouched.
+- **Lock allowlist (added Dec 21, 2026 — Shahid's order):**
+  `LOCK_ALLOWED_EMAILS` in `billing.ts` currently holds exactly one
+  extra account, `harrismehmood1@outlook.com`, which is treated
+  exactly like the owner for access while the lock is on (sign-in,
+  all data routes, Ask MTS; `/api/auth/me` reports `siteClosed:false`
+  for his session so he never sees the black page). Everyone else
+  stays locked out. Remove his line to revoke; matching is
+  case-insensitive.
 - **To reopen the site: set `OWNER_ONLY_LOCK = false`** (one line in
   `billing.ts`), commit, push — Workers Builds does the rest.
 
