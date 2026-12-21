@@ -120,6 +120,21 @@ gone. Check the deployed version's bindings instead.
   `refused`. To review unanswered questions, pull:
   `SELECT question, answer, created_at FROM assistant_questions WHERE status='refused' ORDER BY created_at DESC`.
 
+## High Momentum view (added Dec 21, Shahid-confirmed)
+
+- Third selector tile beside "halal" in `client/src/App.tsx`; the
+  gate itself is pure logic in `client/src/momentum.ts`
+  (unit-tested in `tests/momentum.test.ts`): a stock shows ONLY if
+  ALL five pass — price $1–$25, gain ≥10% (the showing session's
+  pctChange; same cut in every session, no lower pre-market cut),
+  displayRvol ≥5x (Webull's live RVOL 10D; null fails — the plain
+  rvol fallback does NOT pass), float (displaySharesOut ??
+  sharesOut) under 20M, headline (newsAt) within 4 hours. Inside
+  the view, a clean/halal side switch applies the side's usual
+  rule on top. Same five rules as the Muse MTS scanner; derived
+  client-side from the dashboard rows, no extra fetch, no server
+  change. Detail-sheet badges follow the active side.
+
 ## Post-deploy verification checklist (run after ANY deploy)
 
 1. `GET https://halalmts.com/api/auth/me`,
