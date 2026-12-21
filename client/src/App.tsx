@@ -2,12 +2,13 @@ import { Component, memo, useCallback, useEffect, useMemo, useRef, useState, typ
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDownRight, ArrowUpRight, BadgeCheck, ChevronDown, ChevronRight, CircleHelp,
-  ExternalLink, Layers, Newspaper, RefreshCw, Search, ShieldCheck, ShieldX, Star,
+  ExternalLink, Flame, Layers, Newspaper, RefreshCw, Search, ShieldCheck, ShieldX, Star,
   X,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
 import { ChartPanel } from "./ChartPanel";
 import { groupRows, statusLabelKind, type CardGroup } from "./groups";
+import { highMomentumRows, momentumSideRows, type MomentumSide } from "./momentum";
 import { SocialLinks } from "./SocialLinks";
 import type { ScanRow, SessionKind, SheetTick } from "./types";
 
@@ -623,6 +624,12 @@ export function App() {
   const [cardGroup, setCardGroup] = useState<CardGroup>("main");
   const [filter, setFilter] = useState("");
   const [listMode, setListMode] = useStored("halal-list-mode", "list1", ["list1", "list2"] as const);
+  // High Momentum view (Dec 21, Shahid-confirmed for the website):
+  // a third selector tile beside halal. Session-only state — opening
+  // the site still lands on the clean business / halal lists exactly
+  // as before. Inside the view, a clean/halal side switch.
+  const [hmOpen, setHmOpen] = useState(false);
+  const [hmSide, setHmSide] = useState<MomentumSide>("clean");
   const [viewMode, setViewMode] = useState<"phone" | "laptop">(() => {
     try {
       const saved = window.localStorage.getItem("halal-view-mode");
@@ -637,7 +644,10 @@ export function App() {
 
   const isLaptop = viewMode === "laptop";
   const isList2 = listMode === "list2";
-  const badgeMode: BadgeMode = isList2 ? "list2" : "list1";
+  // Detail-sheet badges follow the view on screen: in High Momentum
+  // they follow the active side (clean side = business badges, halal
+  // side = the MX / Musaffa / Zoya verdict section), like Muse MTS.
+  const badgeMode: BadgeMode = hmOpen ? (hmSide === "halal" ? "list2" : "list1") : isList2 ? "list2" : "list1";
   const effectiveSession: SessionKind | undefined = manualSession ?? snapshot?.session ?? snapshot?.autoSession;
 
   const snapshotRef = useRef<Dash | null>(snapshot);
@@ -804,6 +814,16 @@ export function App() {
   const shownMain = displayList.filter((r) => matches(r.ticker, r.name));
   const shownFiltered = filteredList.filter((r) => matches(r.ticker, r.name));
 
+  // High Momentum (Dec 21): the five rules over the same snapshot
+  // rows, then the active side's rule. Derived from `rows`, which
+  // changes on every tick paint, so the 4-hour news window and the
+  // live RVOL re-check with the feed — no extra fetch.
+  const hmAll = useMemo(() => highMomentumRows(rows), [rows]);
+  const hmSideList = useMemo(() => momentumSideRows(rows, hmSide), [rows, hmSide]);
+  const hmShown = hmSideList.filter((r) => matches(r.ticker, r.name));
+  const hmCleanCount = useMemo(() => momentumSideRows(rows, "clean").length, [rows]);
+  const hmHalalCount = useMemo(() => momentumSideRows(rows, "halal").length, [rows]);
+
   const stats: { group: CardGroup; label: string; value: number; sub: string; color: string; glow: string; icon: ReactNode }[] = [
     { group: "all", label: "Top Gainers", value: rows.length || data?.gainersCount || 0, sub: "all prices", color: "var(--text)", glow: "rgba(147,161,175,0.5)", icon: <Layers size={13} aria-hidden /> },
     { group: "main", label: isList2 ? "Halal" : "Business clean", value: mainList.length, sub: isList2 ? "MX · Musaffa · Zoya" : "passed screen", color: isList2 ? "var(--accent)" : "#f7b955", glow: "rgba(0,214,150,0.65)", icon: <ShieldCheck size={13} aria-hidden /> },
@@ -903,6 +923,87 @@ export function App() {
     </section>
   );
 
+  /* High Momentum view (Dec 21): same rows, same row rendering and
+     detail sheet as the lists — only the membership changes (all
+     five rules + the active side's rule, see momentum.ts). */
+  const hmStats: { label: string; value: number; sub: string; color: string; glow: string; icon: ReactNode }[] = [
+    { label: "Pass all 5 rules", value: hmAll.length, sub: "$1–$25 · 10%+ · RVOL 5×+", color: "#ffb03a", glow: "rgba(255,150,60,0.6)", icon: <Flame size={13} aria-hidden /> },
+    { label: "Clean business side", value: hmCleanCount, sub: "business-clean + all 5", color: "#f7b955", glow: "rgba(247,185,85,0.6)", icon: <ShieldCheck size={13} aria-hidden /> },
+    { label: "Halal side", value: hmHalalCount, sub: "MX / Musaffa / Zoya + all 5", color: "var(--accent)", glow: "rgba(0,214,150,0.65)", icon: <BadgeCheck size={13} aria-hidden /> },
+  ];
+  const hmSection = (
+    <section aria-label="High Momentum" className="mt-4 min-w-0">
+      {/* Side switch — same tile pattern as the main selector */}
+      <div className="card-3d grid grid-cols-2 gap-2 p-2" role="group" aria-label="Choose High Momentum side">
+        {([
+          { key: "clean", icon: <ShieldCheck size={15} strokeWidth={2.5} aria-hidden />, title: "clean business", sub: "Business clean · all 5 rules", color: "#f7b955", bg: "linear-gradient(180deg, rgba(247,185,85,0.22), rgba(247,185,85,0.10))", ring: "rgba(247,185,85,0.55)" },
+          { key: "halal", icon: <BadgeCheck size={15} strokeWidth={2.5} aria-hidden />, title: "halal", sub: "MX • Musaffa • Zoya · all 5 rules", color: "var(--accent)", bg: "linear-gradient(180deg, rgba(18,214,154,0.22), rgba(0,192,135,0.10))", ring: "rgba(0,214,150,0.55)" },
+        ] as const).map((t) => {
+          const active = hmSide === t.key;
+          return (
+            <button key={t.key} type="button" aria-pressed={active} onClick={() => setHmSide(t.key)}
+              className="rounded-2xl px-2.5 py-2 text-left"
+              style={active
+                ? { background: t.bg, boxShadow: `inset 0 0 0 1.5px ${t.ring}, inset 0 1px 0 rgba(255,255,255,0.10), 0 4px 12px rgba(0,0,0,0.35)` }
+                : { boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.06)" }}>
+              <span className="flex items-center gap-1.5 text-xs font-extrabold tracking-tight" style={{ color: t.color, opacity: active ? 1 : 0.75 }}>{t.icon} {t.title}</span>
+              <span className="mt-0.5 block text-[10px] leading-snug text-[var(--dim)]">{t.sub}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="mt-3 grid grid-cols-3 gap-2">
+        {hmStats.map((s) => (
+          <div key={s.label} className="stat-3d px-2.5 py-2.5 text-left" style={{ "--stat-glow": s.glow } as CSSProperties}>
+            <p className="flex items-center gap-1 text-[10px] font-bold uppercase leading-tight tracking-wider" style={{ color: s.color }}>{s.icon} {s.label}</p>
+            <p className="num mt-1 text-[20px] font-bold leading-none" style={{ color: s.color }}>{s.value.toLocaleString()}</p>
+            <p className="mt-1 text-[10px] leading-tight text-[var(--dim2)]">{s.sub}</p>
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-4 flex items-end justify-between gap-3">
+        <h2 className="flex items-center gap-2 text-lg font-extrabold tracking-tight">
+          {`High Momentum — ${hmSide === "halal" ? "halal" : "clean business"}`}
+        </h2>
+        <span className="num shrink-0 rounded-full bg-[var(--surface2)] px-3 py-1 text-xs font-bold text-[var(--dim)]">
+          {hmShown.length} shown
+        </span>
+      </div>
+      <p className="mt-1.5 text-[11px] leading-snug text-[var(--dim2)]">
+        All 5 must pass — price $1–$25 · +10% in every session · RVOL 5×+ · float under 20M · headline within 4 hours
+      </p>
+      <div className="relative mt-2.5">
+        <span className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-[var(--dim2)]" aria-hidden><Search size={16} /></span>
+        <input aria-label="Search ticker or company" value={filter} onChange={(e) => setFilter(e.target.value)}
+          placeholder="Search ticker or company…" className="input-well w-full rounded-2xl py-2.5 pl-10 pr-4 text-sm placeholder:text-[var(--dim2)]" />
+      </div>
+      <div className="card-3d mt-2.5 overflow-hidden">
+        <div className="num mts-head" aria-hidden>
+          <span className="mts-rank">#</span>
+          <span>Symbol</span>
+          <span className="mts-num">Price · %</span>
+          <span className="mts-num">Float</span>
+          <span className="mts-num">RVOL</span>
+          <span className="mts-star" />
+        </div>
+        <div className="mts-list">
+        {hmShown.map((r, i) => (
+          <StockRow key={r.ticker} row={r} rank={i + 1} onOpen={onOpen} onStar={onStar} />
+        ))}
+        </div>
+        {data && hmShown.length === 0 && (
+          <p className="px-4 py-6 text-center text-sm text-[var(--dim)]">
+            {filter ? "No High Momentum stocks match that search." : "No stock passes all 5 rules right now."}
+          </p>
+        )}
+        {!data && !loadError && <p className="px-4 py-6 text-center text-sm text-[var(--dim)]">Loading…</p>}
+        {!data && loadError && <p className="px-4 py-6 text-center text-sm" style={{ color: "var(--loss)" }}>Couldn't load. Tap Refresh.</p>}
+      </div>
+    </section>
+  );
+
   return (
     <div className={`relative min-h-screen text-[var(--text)]${isLaptop ? " view-laptop" : ""}${isLaptop && selected ? " view-laptop-detail" : ""}`}>
       <div className="scene" aria-hidden />
@@ -965,15 +1066,16 @@ export function App() {
           </button>
         </div>
 
-        {/* Main switch */}
-        <div className="card-3d mt-2.5 grid grid-cols-2 gap-2 p-2" role="group" aria-label="Choose which list to view">
+        {/* Main switch — clean business / halal, plus the High
+            Momentum view beside halal (Dec 21). */}
+        <div className="card-3d mt-2.5 grid grid-cols-3 gap-2 p-2" role="group" aria-label="Choose which list to view">
           {([
             { key: "list1", icon: <ShieldCheck size={15} strokeWidth={2.5} aria-hidden />, title: "clean business", sub: "Business only · all prices", color: "#f7b955", bg: "linear-gradient(180deg, rgba(247,185,85,0.22), rgba(247,185,85,0.10))", ring: "rgba(247,185,85,0.55)" },
             { key: "list2", icon: <BadgeCheck size={15} strokeWidth={2.5} aria-hidden />, title: "halal", sub: "MX • Musaffa • Zoya Verified", color: "var(--accent)", bg: "linear-gradient(180deg, rgba(18,214,154,0.22), rgba(0,192,135,0.10))", ring: "rgba(0,214,150,0.55)" },
           ] as const).map((t) => {
-            const active = listMode === t.key;
+            const active = !hmOpen && listMode === t.key;
             return (
-              <button key={t.key} type="button" aria-pressed={active} onClick={() => { setListMode(t.key); setCardGroup("main"); }}
+              <button key={t.key} type="button" aria-pressed={active} onClick={() => { setListMode(t.key); setHmOpen(false); setCardGroup("main"); }}
                 className="rounded-2xl px-2.5 py-2 text-left"
                 style={active
                   ? { background: t.bg, boxShadow: `inset 0 0 0 1.5px ${t.ring}, inset 0 1px 0 rgba(255,255,255,0.10), 0 4px 12px rgba(0,0,0,0.35)` }
@@ -983,6 +1085,16 @@ export function App() {
               </button>
             );
           })}
+          <button type="button" aria-pressed={hmOpen} onClick={() => setHmOpen(true)}
+            className="rounded-2xl px-2.5 py-2 text-left"
+            style={hmOpen
+              ? { background: "linear-gradient(180deg, rgba(255,150,60,0.22), rgba(255,110,0,0.10))", boxShadow: "inset 0 0 0 1.5px rgba(255,150,60,0.55), inset 0 1px 0 rgba(255,255,255,0.10), 0 4px 12px rgba(0,0,0,0.35)" }
+              : { boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.06)" }}>
+            <span className="flex items-center gap-1.5 text-xs font-extrabold tracking-tight" style={{ color: "#ffb03a", opacity: hmOpen ? 1 : 0.75 }}>
+              <Flame size={15} strokeWidth={2.5} aria-hidden /> High Momentum
+            </span>
+            <span className="mt-0.5 block text-[10px] leading-snug text-[var(--dim)]">All 5 rules · $1–$25</span>
+          </button>
         </div>
 
         {refresh.isError && (
@@ -996,6 +1108,7 @@ export function App() {
           </p>
         )}
 
+        {!hmOpen && (
         <div className="mt-3 grid grid-cols-4 gap-2">
           {stats.map((s) => {
             const active = cardGroup === s.group;
@@ -1017,8 +1130,18 @@ export function App() {
             );
           })}
         </div>
+        )}
 
-        {isLaptop && selected ? (
+        {hmOpen ? (
+          isLaptop && selected ? (
+            <div className="grid grid-cols-[minmax(0,1fr)_440px] items-start gap-5">
+              <div className="min-w-0">{hmSection}</div>
+              <div className="mt-4">{detailNode}</div>
+            </div>
+          ) : (
+            hmSection
+          )
+        ) : isLaptop && selected ? (
           <div className="grid grid-cols-[minmax(0,1fr)_440px] items-start gap-5">
             <div className="min-w-0">{listSection}</div>
             <div className="mt-4">{detailNode}</div>
