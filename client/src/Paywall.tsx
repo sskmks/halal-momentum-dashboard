@@ -60,15 +60,12 @@ export function Gate({ children }: { children: ReactNode }) {
   // let the API decide (it still 402s when the paywall is enforced).
   if (failed) return <>{children}</>;
   if (!me) return null; // boot shell in index.html covers this beat
-  // Owner-only lock (Dec 21): while siteClosed is on, a signed-in
-  // non-owner gets the closed screen (no lists, no data) and a
-  // signed-out visitor gets the normal sign-in page, which shows
-  // the closed line under its header — the form still works for the
-  // owner. The owner signed in falls through to the site as usual.
-  if (me.siteClosed) {
-    if (me.user && !me.user.isOwner) return <ClosedScreen email={me.user.email} />;
-    if (!me.user) return <Paywall me={me} reload={load} />;
-  }
+  // Owner-only lock (Dec 21): while siteClosed is on, EVERYONE but
+  // the signed-in owner sees a completely black page — no text, no
+  // form, nothing (the API still 403s non-owner login/register
+  // underneath). The owner signed in falls through to the site as
+  // usual.
+  if (me.siteClosed && !me.user?.isOwner) return <BlackScreen />;
   if (!me.paywallEnabled || me.entitled) {
     return (
       <>
@@ -127,29 +124,15 @@ function AccountButton({ email, isOwner, showBilling = true }: { email: string; 
   );
 }
 
-// Owner-only lock: what a signed-in NON-owner sees — the closed
-// line and a way out. No lists, no data (the API 403s them anyway).
-function ClosedScreen({ email }: { email: string }) {
-  const logout = async () => {
-    await req("/api/auth/logout", {}).catch(() => null);
-    window.location.reload();
-  };
+// Owner-only lock: what everyone but the signed-in owner sees —
+// a completely black page. No text, no form, no controls; the
+// overlay also covers the floating Ask MTS pill.
+function BlackScreen() {
   return (
-    <div className="flex min-h-dvh flex-col items-center justify-center px-4 py-10">
-      <div className="w-full max-w-sm rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center shadow-2xl">
-        <div className="text-3xl font-black tracking-tight text-[var(--text)]">MTS</div>
-        <div className="mt-1 text-sm text-[var(--dim)]">Halal Momentum — live</div>
-        <p className="mt-5 text-[15px] font-semibold leading-snug text-[var(--text)]">{CLOSED_LINE}</p>
-        <div className="mt-4 truncate text-xs text-[var(--dim)]">{email}</div>
-        <button
-          type="button"
-          onClick={logout}
-          className="mt-5 w-full rounded-xl bg-[var(--surface2)] px-4 py-3 text-base font-bold text-[var(--text)]"
-        >
-          Sign out
-        </button>
-      </div>
-    </div>
+    <div
+      aria-hidden
+      style={{ position: "fixed", inset: 0, background: "#000", zIndex: 9999 }}
+    />
   );
 }
 
