@@ -43,6 +43,32 @@ export const TRIAL_DAYS = 3;
 export const DEFAULT_TRIAL_CODE = "MTS99";
 export const DEFAULT_FREE_TRIAL_CODE = "MTSFREE";
 
+/**
+ * OWNER-ONLY LOCK (Dec 21, 2026 — Shahid's order): while true, the
+ * site is closed to everyone except the owner account (OWNER_EMAIL)
+ * while he fixes some problems. Non-owners cannot log in or register
+ * (403 + the closed message, before any user row or session is
+ * created), a signed-in non-owner is reported not-entitled with
+ * siteClosed:true on /api/auth/me, and every data route (dashboard
+ * actions, Ask MTS, sign-in preview, billing) 403s for them.
+ * NOTHING is deleted — accounts, sessions and data are untouched.
+ * To reopen the site, set this to false. That is the only change
+ * needed; it is one line.
+ */
+export const OWNER_ONLY_LOCK = true;
+export const SITE_CLOSED_MESSAGE =
+  "MTS is temporarily closed while we fix a few things. Please check back soon.";
+
+/** True when this email is the owner account (OWNER_EMAIL). */
+export function isOwnerEmail(env: BillingEnv, email: string | null | undefined): boolean {
+  if (!email || !env.OWNER_EMAIL) return false;
+  return normalizeEmail(env.OWNER_EMAIL) === normalizeEmail(email);
+}
+/** True when the owner-only lock blocks this email (lock on + not the owner). */
+export function lockedOut(env: BillingEnv, email: string | null | undefined): boolean {
+  return OWNER_ONLY_LOCK && !isOwnerEmail(env, email);
+}
+
 export function paywallEnabled(env: BillingEnv): boolean {
   return env.PAYWALL_ENABLED === "1" || env.PAYWALL_ENABLED === "true";
 }
@@ -100,6 +126,20 @@ export function entitledNow(env: BillingEnv, user: UserRow | null, nowSec = Math
   if (freeWithAccount(env)) return user !== null;
   if (!paywallEnforced(env)) return true;
   return isEntitled(user, nowSec);
+}
+
+/**
+ * Entitlement as REPORTED on /api/auth/me: while the owner-only
+ * lock is on, only the owner reports entitled — a signed-in
+ * non-owner reports entitled:false (and siteClosed:true) so the
+ * client shows the closed screen. entitledNow above deliberately
+ * keeps its per-mode contract; the lock override lives here and in
+ * the route gates (index.ts + handleBilling), which 403 non-owners
+ * before entitledNow is ever consulted for them.
+ */
+export function reportedEntitled(env: BillingEnv, user: UserRow | null): boolean {
+  if (!OWNER_ONLY_LOCK) return entitledNow(env, user);
+  return user !== null && (user.is_owner === 1 || isOwnerEmail(env, user.email));
 }
 
 export function normalizeEmail(email: string): string {
@@ -420,8 +460,9 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
         paywallEnabled: false,
         freeWithAccount: freeWithAccount(env),
         stripeConfigured: stripeConfigured(env),
+        siteClosed: OWNER_ONLY_LOCK,
         user: null,
-        entitled: true,
+        entitled: reportedEntitled(env, null),
       });
     }
     const user = await currentUser(env, request);
@@ -429,8 +470,9 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
       paywallEnabled: gateActive(env),
       freeWithAccount: freeWithAccount(env),
       stripeConfigured: stripeConfigured(env),
-      user: publicUser(user, entitledNow(env, user)),
-      entitled: entitledNow(env, user),
+      siteClosed: OWNER_ONLY_LOCK,
+      user: publicUser(user, reportedEntitled(env, user)),
+      entitled: reportedEntitled(env, user),
     });
   }
 
@@ -447,6 +489,9 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
     const password = String(body.password ?? "");
     if (!validEmail(email)) return json({ error: "Enter a valid email." }, 400);
     if (password.length < 8) return json({ error: "Password must be at least 8 characters." }, 400);
+    // Owner-only lock: reject BEFORE any user row is created or any
+    // session is issued. The owner's own login/register is unchanged.
+    if (lockedOut(env, email)) return json({ error: SITE_CLOSED_MESSAGE }, 403);
     await tables(env.DB);
     let user = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(email).first<UserRow>();
     if (path === "/api/auth/register") {
@@ -492,6 +537,8 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
   // Everything below needs a logged-in user.
   const user = await currentUser(env, request);
   if (!user) return json({ error: "Log in first." }, 401);
+  // Owner-only lock: billing actions are owner-only while it is on.
+  if (lockedOut(env, user.email)) return json({ error: SITE_CLOSED_MESSAGE }, 403);
 
   if (path === "/api/billing/checkout") {
     if (!stripeConfigured(env)) return json({ error: "Payments are not set up yet." }, 503);
