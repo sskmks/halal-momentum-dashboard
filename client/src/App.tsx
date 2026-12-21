@@ -456,7 +456,7 @@ const DetailSheet = memo(function DetailSheet({ ticker, row, onClose, onSetBusin
         )}
       </div>
 
-      {mode === "list2" && (() => {
+      {(() => {
         const verdict = d?.list2Verdict ?? row?.list2Verdict ?? "check";
         const halalSrc = d?.halalSources ?? row?.halalSources ?? [];
         const sources = [
