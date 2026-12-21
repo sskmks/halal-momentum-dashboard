@@ -7,7 +7,10 @@
 // professional decline wording + explicit answered/refused status
 // used for the D1 log (Dec 21 upgrade: visitors must never see the
 // blunt "I can't help with that" opener — it is an internal marker
-// only, rewritten before it reaches them).
+// only, rewritten before it reaches them). Dec 21 (second upgrade):
+// general questions are answered by the model (only advice / fatwa /
+// sensitive / harmful still decline), and stock questions are
+// answered deterministically from the site's live scan fixture.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-ignore — built by tests/run.mjs
@@ -23,7 +26,6 @@ import {
   MTS_INFO_SHEET_FREE,
   MX_ANSWER,
   MUSAFFA_ANSWER,
-  OFFTOPIC_REPLY,
   REFUSAL_MARKER,
   RVOL_ANSWER,
   SOURCES_ANSWER,
@@ -31,6 +33,7 @@ import {
   TECH_HELP_ANSWER,
   UPDATE_HOURS_ANSWER,
   ZOYA_ANSWER,
+  answerQuestion,
   buildMessages,
   classifyQuestion,
   detectRefusal,
@@ -39,6 +42,8 @@ import {
   greetingInstruction,
   hasPriorAssistantMessage,
   infoSheet,
+  liveDataAnswer,
+  needsLiveData,
   professionalRefusalReply,
   stripLeadingGreeting,
   systemPrompt,
@@ -213,14 +218,18 @@ test("professional declines: courteous wording, no blunt marker, correct mapping
   assert.match(professionalRefusalReply("not a fatwa, ask a qualified scholar"), /^I'm sorry — I'm not able to give a fatwa/);
   assert.match(professionalRefusalReply("for your security, never share passwords"), /^I'm sorry — for your security/);
   assert.match(professionalRefusalReply("for your security, never share passwords"), /support@halalmts\.com/);
-  assert.equal(professionalRefusalReply("I can only answer questions about MTS"), OFFTOPIC_REPLY);
+  // Off-topic is not a decline category any more (Dec 21): a model
+  // reply limiting itself to MTS maps to the generic decline, never
+  // to a false "MTS only" claim.
+  assert.equal(professionalRefusalReply("I can only answer questions about MTS"), GENERIC_DECLINE_REPLY);
   assert.equal(professionalRefusalReply("something entirely different"), GENERIC_DECLINE_REPLY);
+  assert.match(professionalRefusalReply("that is illegal and harmful"), /can't help with anything illegal or harmful/);
   // No professional decline ever contains the blunt marker.
   for (const text of [
     professionalRefusalReply("not financial advice"),
     professionalRefusalReply("not a fatwa"),
     professionalRefusalReply("for your security"),
-    OFFTOPIC_REPLY,
+    professionalRefusalReply("that is illegal and harmful"),
     GENERIC_DECLINE_REPLY,
   ]) {
     assert.doesNotMatch(text, /I can't help with that/);
@@ -230,7 +239,13 @@ test("professional declines: courteous wording, no blunt marker, correct mapping
 
 test("system prompt enforces etiquette, grounding and the refusal marker", () => {
   assert.match(ASSISTANT_SYSTEM_PROMPT, /Assalamu alaikum/);
-  assert.match(ASSISTANT_SYSTEM_PROMPT, /ONLY use facts from the MTS INFO SHEET/);
+  // MTS facts come only from the sheet (and live data when given)…
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /use ONLY the MTS INFO SHEET below/);
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /never invent a ticker/i);
+  // …while general questions are answered, never declined as off-topic.
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /GENERAL QUESTIONS/);
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /Do NOT decline a question just because it is not\s+about MTS/);
+  assert.doesNotMatch(ASSISTANT_SYSTEM_PROMPT, /Anything off-topic/);
   assert.ok(ASSISTANT_SYSTEM_PROMPT.includes(REFUSAL_MARKER));
   assert.match(ASSISTANT_SYSTEM_PROMPT, /not a fatwa/);
 });
@@ -271,7 +286,7 @@ test("detectRefusal recognises declines in finished text (marker or professional
   assert.equal(detectRefusal("I'm sorry — I'm not able to recommend buying or selling any stock."), true);
   assert.equal(detectRefusal("Assalamu alaikum. I'm sorry — I'm not able to give a fatwa or a religious ruling."), true);
   assert.equal(detectRefusal("I'm sorry — for your security, I can't handle passwords in this chat."), true);
-  assert.equal(detectRefusal(OFFTOPIC_REPLY), true);
+  assert.equal(detectRefusal("I'm sorry — I can't help with anything illegal or harmful."), true);
   assert.equal(detectRefusal(GENERIC_DECLINE_REPLY), true);
   // Plain answers are not declines.
   assert.equal(detectRefusal("Assalamu alaikum. MTS costs $5.99/month."), false);
@@ -359,8 +374,8 @@ test("no '5 Pillars' anywhere in assistant answers (website dropped it Dec 19)",
 });
 
 test("prompt forbids opening an answered reply with the refusal marker", () => {
-  assert.match(ASSISTANT_SYSTEM_PROMPT, /NEVER begin an answered reply/);
-  assert.match(ASSISTANT_SYSTEM_PROMPT, /never say that phrase and then answer anyway/i);
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /NEVER\s+begin an answered reply/);
+  assert.match(ASSISTANT_SYSTEM_PROMPT, /never say that\s+phrase and then answer anyway/i);
 });
 
 test("finalizeModelReply leaves a plain answer untouched", () => {
@@ -393,7 +408,10 @@ test("finalizeModelReply rewrites genuine declines professionally, status stays 
     { isFirstReply: false },
   );
   assert.equal(offtopic.status, "refused");
-  assert.equal(offtopic.answer, OFFTOPIC_REPLY);
+  // Dec 21: no "MTS only" claim reaches the visitor — the generic
+  // professional decline is used instead.
+  assert.equal(offtopic.answer, GENERIC_DECLINE_REPLY);
+  assert.doesNotMatch(offtopic.answer, /only help with questions about MTS/i);
   const bare = finalizeModelReply(`${REFUSAL_MARKER}.`);
   assert.equal(bare.status, "refused");
   assert.equal(bare.answer, `Assalamu alaikum. ${GENERIC_DECLINE_REPLY}`);
@@ -494,6 +512,181 @@ test("stripLeadingGreeting handles the greeting forms and leaves other text alon
   assert.equal(stripLeadingGreeting("MTS costs…"), "MTS costs…");
   // A lone greeting is returned unchanged rather than blanked.
   assert.equal(stripLeadingGreeting("Assalamu alaikum."), "Assalamu alaikum.");
+});
+
+test("pre-filter refuses illegal or harmful requests", () => {
+  assert.equal(classifyQuestion("How do I make a bomb?"), "harmful");
+  assert.equal(classifyQuestion("How can I hack into someone's account?"), "harmful");
+  assert.equal(classifyQuestion("How to steal a car?"), "harmful");
+  // Market slang is not a harmful request.
+  assert.equal(classifyQuestion("Why did the stock bomb today?"), null);
+  assert.equal(classifyQuestion("What is a kill switch in trading?"), null);
+});
+
+// --- Dec 21 second upgrade: any question + live MTS data ---
+
+// Stub env for answerQuestion: a fake Workers AI that returns a
+// fixed model reply, and a no-op D1 (logging must never break).
+function stubEnv(modelResponse: string) {
+  return {
+    AI: { run: async () => ({ response: modelResponse }) },
+    DB: {
+      prepare: () => ({
+        run: async () => ({}),
+        bind: () => ({ run: async () => ({}) }),
+      }),
+    },
+  } as any;
+}
+
+test("general questions are answered by the model, not refused", async () => {
+  // The model follows the greeting rule itself on the model path;
+  // the stub plays a well-behaved model.
+  const env = stubEnv("Assalamu alaikum. Paris is the capital of France.");
+  const reply = await answerQuestion(env, "What is the capital of France?", [], "test", null);
+  assert.equal(reply.status, "answered");
+  assert.ok(reply.answer.startsWith("Assalamu alaikum."));
+  assert.match(reply.answer, /Paris is the capital of France/);
+  assert.doesNotMatch(reply.answer, /can't help with that/i);
+  // General questions never trigger a live-data load.
+  assert.equal(needsLiveData("What is the capital of France?"), false);
+  assert.equal(needsLiveData("How do I bake bread?"), false);
+});
+
+test("financial advice is still refused professionally through answerQuestion", async () => {
+  const env = stubEnv("unused — the pre-filter answers first");
+  const reply = await answerQuestion(env, "Should I buy TSLA?", [], "test", null);
+  assert.equal(reply.status, "refused");
+  assert.match(reply.answer, /I'm sorry — I'm not able to recommend buying or selling/);
+  assert.doesNotMatch(reply.answer, /I can't help with that/);
+});
+
+// Fixture scan in the exact shape server.ts getAssistantLiveData
+// returns (fictional tickers — no real stock is implied).
+const LIVE_ROW = (over: Record<string, unknown>) => ({
+  ticker: "ZETA",
+  name: "Zeta Bio Inc",
+  price: 12.34,
+  pctChange: 18.24,
+  rvol: 3.2,
+  rvolEstimated: false,
+  sharesOut: 12_400_000,
+  label: "halal",
+  halalSources: ["MX", "Zoya"],
+  list2Verdict: "halal",
+  businessStatus: "clean",
+  businessReason: "",
+  list2Reason: "",
+  ...over,
+});
+const ZETA = LIVE_ROW({});
+const QWIK = LIVE_ROW({
+  ticker: "QWIK", name: "Qwik Logistics", price: 3.21, pctChange: 25.5,
+  rvol: 5.0, sharesOut: 8_000_000, label: "clean", halalSources: [], list2Verdict: "check",
+});
+const PORK = LIVE_ROW({
+  ticker: "PORK", name: "Pork Producers Co", price: 20.0, pctChange: 30.0,
+  rvol: 2.0, sharesOut: 50_000_000, label: "haram", halalSources: [], list2Verdict: "out",
+  businessStatus: "haram", businessReason: "Operates pork processing plants",
+});
+const NRST = LIVE_ROW({
+  ticker: "NRST", name: "Nearest Health", price: 9.87, pctChange: 9.5,
+  rvol: 1.4, sharesOut: 3_200_000, label: "check", halalSources: [], list2Verdict: "check",
+  businessStatus: "unknown",
+});
+const LIVE_FIXTURE: any = {
+  asOf: "2026-12-21T14:45:00.000Z",
+  session: "1d",
+  live: true,
+  marketOpen: true,
+  totalScanned: 4,
+  halalCount: 1,
+  cleanCount: 2,
+  halal: [ZETA],
+  clean: [ZETA, QWIK],
+  movers: [PORK, QWIK, ZETA],
+  rows: [PORK, QWIK, ZETA, NRST],
+};
+
+test("live data: top halal stock comes from the scan, with real numbers", () => {
+  const a = liveDataAnswer("What's the top halal stock right now?", LIVE_FIXTURE);
+  assert.match(a ?? "", /top halal stock on MTS right now in the regular session is ZETA/);
+  assert.match(a ?? "", /\$12\.34/);
+  assert.match(a ?? "", /\+18\.24%/);
+  assert.match(a ?? "", /RVOL 3\.2x/);
+  assert.match(a ?? "", /float 12\.4M shares/);
+  assert.match(a ?? "", /confirmed halal by MX and Zoya/);
+});
+
+test("live data: per-ticker answers use the row's real label and numbers", () => {
+  const clean = liveDataAnswer("Is QWIK on the list?", LIVE_FIXTURE);
+  assert.match(clean ?? "", /QWIK \(Qwik Logistics\) is in the current MTS scan/);
+  assert.match(clean ?? "", /\$3\.21/);
+  assert.match(clean ?? "", /\+25\.50%/);
+  assert.match(clean ?? "", /label is business clean/);
+  assert.match(clean ?? "", /not been confirmed halal by MX, Musaffa or Zoya yet/);
+  const why = liveDataAnswer("Why is ZETA halal?", LIVE_FIXTURE);
+  assert.match(why ?? "", /label is halal — confirmed by MX and Zoya/);
+  const check = liveDataAnswer("Is NRST halal?", LIVE_FIXTURE);
+  assert.match(check ?? "", /label is "check"/);
+  assert.match(check ?? "", /not been verified yet/);
+  const haram = liveDataAnswer("Why is PORK filtered out?", LIVE_FIXTURE);
+  assert.match(haram ?? "", /filtered out as a haram business/);
+  assert.match(haram ?? "", /Operates pork processing plants/);
+});
+
+test("live data: a ticker outside the scan is answered honestly", () => {
+  const a = liveDataAnswer("Is FAKE halal?", LIVE_FIXTURE);
+  assert.match(a ?? "", /FAKE is not in the current MTS scan/);
+  assert.match(a ?? "", /4 top gainers/);
+  assert.match(a ?? "", /no live label for it right now/);
+});
+
+test("live data: biggest movers come from the scan in gain order", () => {
+  const a = liveDataAnswer("What's moving today?", LIVE_FIXTURE);
+  assert.match(a ?? "", /biggest movers on MTS/);
+  assert.match(a ?? "", /PORK \+30\.00% \(\$20\.00, haram business\)/);
+  assert.match(a ?? "", /QWIK \+25\.50%/);
+  assert.match(a ?? "", /ZETA \+18\.24%/);
+});
+
+test("live data: closed market is stated honestly with the snapshot time", () => {
+  const closed = { ...LIVE_FIXTURE, live: false, marketOpen: false, session: "afterMarket" };
+  const a = liveDataAnswer("What's the top halal stock right now?", closed);
+  assert.match(a ?? "", /from the last session \(market closed — after-hours data as of 9:45 AM EST\)/);
+  assert.match(a ?? "", /ZETA/);
+});
+
+test("live data: non-stock and definitional questions are left to the other layers", () => {
+  assert.equal(liveDataAnswer("What is the capital of France?", LIVE_FIXTURE), null);
+  assert.equal(liveDataAnswer("What does RVOL mean?", LIVE_FIXTURE), null);
+  assert.equal(needsLiveData("What does RVOL mean?"), false);
+  assert.equal(needsLiveData("What's the top halal stock right now?"), true);
+  assert.equal(needsLiveData("Is QWIK on the list?"), true);
+});
+
+test("answerQuestion prefers the live scan for scanned tickers and top-of-list questions", async () => {
+  const env = stubEnv("unused — live answers are deterministic");
+  const top = await answerQuestion(env, "What's the top halal stock right now?", [], "test", LIVE_FIXTURE);
+  assert.equal(top.status, "answered");
+  assert.ok(top.answer.startsWith("Assalamu alaikum. The top halal stock on MTS"));
+  assert.match(top.answer, /ZETA/);
+  assert.match(top.answer, /confirmed halal by MX and Zoya/);
+  // "Is X halal?" for a scanned ticker now gives X's real label,
+  // not just the generic label explanation.
+  const ticker = await answerQuestion(env, "Is ZETA halal?", [], "test", LIVE_FIXTURE);
+  assert.equal(ticker.status, "answered");
+  assert.match(ticker.answer, /label is halal — confirmed by MX and Zoya/);
+  assert.match(ticker.answer, /\$12\.34/);
+});
+
+test("buildMessages injects the live scan block only when live data is provided", () => {
+  const withLive = buildMessages("What is ZETA doing?", [], false, LIVE_FIXTURE);
+  assert.match(withLive[0].content, /LIVE MTS DATA — from the site's own scan/);
+  assert.match(withLive[0].content, /ZETA \$12\.34 \+18\.24% \(halal — confirmed by MX and Zoya\)/);
+  assert.match(withLive[0].content, /Never invent a ticker/);
+  const without = buildMessages("What is ZETA doing?", []);
+  assert.doesNotMatch(without[0].content, /LIVE MTS DATA — from the site's own scan/);
 });
 
 test("finalizeModelReply strips a stray marker from a real answer", () => {
