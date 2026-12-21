@@ -10,10 +10,16 @@ interface Me {
   paywallEnabled: boolean;
   // Free-with-account mode: sign-in required, every account entitled.
   freeWithAccount?: boolean;
+  // Owner-only lock (Dec 21): site closed to everyone but the owner.
+  siteClosed?: boolean;
   stripeConfigured: boolean;
   entitled: boolean;
   user: { email: string; entitled: boolean; isOwner: boolean } | null;
 }
+
+// The exact closed line shown to signed-out visitors (on the sign-in
+// page) and to signed-in non-owners (on the closed screen).
+const CLOSED_LINE = "MTS is temporarily closed — we're fixing a few things. Back soon.";
 
 async function req<T>(path: string, body?: Record<string, unknown>): Promise<T> {
   const res = await fetch(path, {
@@ -54,6 +60,15 @@ export function Gate({ children }: { children: ReactNode }) {
   // let the API decide (it still 402s when the paywall is enforced).
   if (failed) return <>{children}</>;
   if (!me) return null; // boot shell in index.html covers this beat
+  // Owner-only lock (Dec 21): while siteClosed is on, a signed-in
+  // non-owner gets the closed screen (no lists, no data) and a
+  // signed-out visitor gets the normal sign-in page, which shows
+  // the closed line under its header — the form still works for the
+  // owner. The owner signed in falls through to the site as usual.
+  if (me.siteClosed) {
+    if (me.user && !me.user.isOwner) return <ClosedScreen email={me.user.email} />;
+    if (!me.user) return <Paywall me={me} reload={load} />;
+  }
   if (!me.paywallEnabled || me.entitled) {
     return (
       <>
@@ -112,6 +127,32 @@ function AccountButton({ email, isOwner, showBilling = true }: { email: string; 
   );
 }
 
+// Owner-only lock: what a signed-in NON-owner sees — the closed
+// line and a way out. No lists, no data (the API 403s them anyway).
+function ClosedScreen({ email }: { email: string }) {
+  const logout = async () => {
+    await req("/api/auth/logout", {}).catch(() => null);
+    window.location.reload();
+  };
+  return (
+    <div className="flex min-h-dvh flex-col items-center justify-center px-4 py-10">
+      <div className="w-full max-w-sm rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center shadow-2xl">
+        <div className="text-3xl font-black tracking-tight text-[var(--text)]">MTS</div>
+        <div className="mt-1 text-sm text-[var(--dim)]">Halal Momentum — live</div>
+        <p className="mt-5 text-[15px] font-semibold leading-snug text-[var(--text)]">{CLOSED_LINE}</p>
+        <div className="mt-4 truncate text-xs text-[var(--dim)]">{email}</div>
+        <button
+          type="button"
+          onClick={logout}
+          className="mt-5 w-full rounded-xl bg-[var(--surface2)] px-4 py-3 text-base font-bold text-[var(--text)]"
+        >
+          Sign out
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
   const [mode, setMode] = useState<"register" | "login">("register");
   const [email, setEmail] = useState("");
@@ -166,6 +207,11 @@ function Paywall({ me, reload }: { me: Me; reload: () => Promise<void> }) {
         <div className="text-center">
           <div className="text-3xl font-black tracking-tight text-[var(--text)]">MTS</div>
           <div className="mt-1 text-sm text-[var(--dim)]">Halal Momentum — live</div>
+          {me.siteClosed && (
+            <div className="mt-5 rounded-xl bg-[var(--warn-bg)] px-4 py-2.5 text-sm font-semibold text-[var(--warn)]">
+              {CLOSED_LINE}
+            </div>
+          )}
           {freeMode ? (
             <div className="mt-5 text-sm font-semibold text-[var(--accent)]">
               Free — just sign in.
