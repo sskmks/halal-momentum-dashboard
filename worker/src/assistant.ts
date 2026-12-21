@@ -5,9 +5,17 @@
 // Workers AI (the AI binding in wrangler.toml — no external API key)
 // with a small fast model, and it may ONLY answer from the fixed MTS
 // info sheet below. It speaks as a respectful Muslim helper and
-// refuses: financial advice, fatwa / religious rulings, anything
-// sensitive (accounts, payments, passwords, personal data), and
-// anything off-topic.
+// answers professionally: most questions about MTS, accounts and
+// using the site are answered from the sheet (many deterministically,
+// before the model), and the few genuine declines — financial
+// advice, fatwa / religious rulings, sensitive data, off-topic —
+// are worded professionally (apology, plain limit, what it CAN do),
+// never with a blunt "I can't help with that" opener. That phrase
+// survives only as REFUSAL_MARKER, an INTERNAL signal the model
+// starts a decline with; finalizeModelReply() rewrites it into the
+// professional wording before a visitor ever sees it, and the
+// exchange is still logged "refused" (Dec 21 upgrade, Shahid: the
+// helper was saying "I can't help" all the time).
 //
 // Every question + answer is logged to D1 (assistant_questions,
 // migration 0015) with a status flag — "answered" or "refused" — so
@@ -39,6 +47,12 @@ import { freeWithAccount } from "./billing";
 
 export const ASSISTANT_MODEL = "@cf/meta/llama-3.2-3b-instruct";
 export const MAX_QUESTION_CHARS = 500;
+// INTERNAL decline signal only — never shown to a visitor. The model
+// is told to begin a genuine decline with this marker;
+// finalizeModelReply() detects it, rewrites the reply into the
+// professional decline wording below, and logs the exchange as
+// "refused". Deterministic declines carry their status explicitly
+// and use the professional wording directly.
 export const REFUSAL_MARKER = "I can't help with that";
 
 // The ONLY facts the helper may use. Written from the site's real
@@ -99,6 +113,43 @@ WHAT EACH ROW SHOWS
   and the latest news.
 - Sessions: visitors can switch between Pre-market, Today and After
   hours views, or leave it on Auto.
+
+READING THE LISTS
+- The four stat cards at the top are clickable and each opens its
+  list: Top Gainers (the full scanned list, about 200 stocks),
+  Business (the clean business list), To Check, and Filtered Out.
+- RVOL is relative volume: how actively a stock is trading compared
+  with its usual volume, shown as a multiple (e.g. 2.4x). The float
+  on a row is its shares outstanding, and the country is the
+  company's country.
+
+UPDATES AND MARKET HOURS
+- The lists update live, about every second, while the site is open
+  during market sessions. The US regular session is 9:30 AM–4:00 PM
+  Eastern Time, with pre-market trading before it and after-hours
+  trading after it.
+- When the market is closed (US nights and weekends), the site
+  shows the last session's lists under a "Market Closed" header.
+  That is expected — the data is the last session's snapshot, not
+  an error.
+
+ACCOUNT HELP
+- Creating an account: register on the sign-in page with an email
+  and a password you choose, then sign in with the same details.
+- Forgot password: the site does NOT currently have a "Forgot
+  password" link or a password-reset feature. A visitor who cannot
+  sign in should email support@halalmts.com for help getting back
+  into their account. Nobody from MTS will ever ask for a password
+  or card details in this chat or by email.
+
+CONTACT AND TECHNICAL HELP
+- Contact: email support@halalmts.com — that is how to reach the
+  MTS team. MTS has no phone number.
+- If the site or a list does not load, or prices look frozen:
+  refresh the page and check your internet connection first. If
+  the market is closed, the "Market Closed" snapshot above is
+  expected. If it still does not work, email
+  support@halalmts.com.
 
 `.trim();
 
@@ -183,13 +234,21 @@ the answer is not in the info sheet, do not guess.
 
 ${freeMode ? PRICE_RULE_FREE : PRICE_RULE_PAID}
 
+BE HELPFUL FIRST — most questions about MTS, its lists, accounts,
+signing in, contact and using the site CAN be answered from the info
+sheet. Answer those fully and professionally, including account and
+technical help (for example a forgotten password: the sheet explains
+there is no reset feature yet and gives the support email).
+
 ANSWERED REPLIES — when you CAN answer from the info sheet, answer
 directly. NEVER begin an answered reply with "${REFUSAL_MARKER}", and
-never say that phrase and then answer anyway. That opening is ONLY
-for the refusals listed below.
+never say that phrase and then answer anyway. That phrase is an
+internal signal, ONLY for the genuine declines listed below — it is
+rewritten into a professional reply before the visitor sees it.
 
-REFUSALS — begin your reply with exactly "${REFUSAL_MARKER}" and then
-politely explain, when the visitor asks for:
+DECLINES — begin your reply with exactly "${REFUSAL_MARKER}" and then
+one polite sentence explaining the limit and what you CAN do instead,
+ONLY when the visitor asks for:
 - Financial advice or a buy/sell recommendation, or a prediction
   about any stock or the market. MTS is a screening tool only — not
   financial advice; the visitor decides for themselves.
@@ -199,12 +258,16 @@ politely explain, when the visitor asks for:
   scholar for a ruling.
 - Anything sensitive: account details, payments, card numbers,
   passwords, emails, personal data, or anything about other users.
-- Anything off-topic or about other products or companies.
+  (Helping a visitor who FORGOT their password is NOT a decline —
+  answer it from the sheet's ACCOUNT HELP section.)
+- Anything off-topic or about other products or companies: politely
+  redirect — this helper can only help with MTS.
 
 For a question about whether a SPECIFIC stock is halal: do not give a
-ruling. Explain how the lists label stocks (halal / business clean /
-haram / check) and that the visitor can look the ticker up in the
-lists on this site.
+ruling, and do not decline either. Explain how the lists label stocks
+(halal / business clean / haram / check), that the visitor can look
+the ticker up in the lists on this site, and that the row shows
+which screening source confirmed it.
 
 MTS INFO SHEET:
 ${infoSheet(freeMode)}
@@ -214,18 +277,70 @@ ${infoSheet(freeMode)}
 export const ASSISTANT_SYSTEM_PROMPT = systemPrompt(false);
 export const ASSISTANT_SYSTEM_PROMPT_FREE = systemPrompt(true);
 
-export type RefusalCategory = "advice" | "fatwa" | "sensitive" | "ruling";
+export type RefusalCategory = "advice" | "fatwa" | "sensitive";
 
+// Professional decline wording (Dec 21 upgrade). A genuine decline
+// is a complete, courteous reply — brief apology, the limit in one
+// plain sentence, and what the helper CAN do or where to go — never
+// the blunt "I can't help with that" opener users kept seeing. The
+// status travels explicitly with these replies (status: "refused"),
+// so the D1 answered/refused log stays accurate without any marker
+// appearing in the user-facing text.
 const REFUSAL_TEXT: Record<RefusalCategory, string> = {
   advice:
-    `${REFUSAL_MARKER}, but I can explain how MTS works. MTS is a screening tool only — not financial advice — so I can't recommend buying or selling any stock or predict prices. The lists show you clean, live movers; the decision is always yours.`,
+    "I'm sorry — I'm not able to recommend buying or selling any stock, or predict prices. MTS is a screening tool only, not financial advice, so the decision is always yours. What I can do is explain how the lists and labels work — for example how the Halal and Clean Business lists are screened — so you can judge the live movers for yourself.",
   fatwa:
-    `${REFUSAL_MARKER}, but I can explain how MTS screening works. MTS is a screening tool only — not a fatwa — so for a religious ruling please ask a qualified scholar. On the site, each stock is labelled halal, business clean, haram or check based on the screening described in the lists.`,
-  ruling:
-    `${REFUSAL_MARKER} for a specific stock, but I can explain the labels. MTS does not rule on individual stocks: a stock labelled "halal" was confirmed halal by at least one of MX (Muslim Xchange), Musaffa, or Zoya, "business clean" passed the business-only screen, "haram" was filtered out, and "check" is not verified yet. For a religious ruling, please ask a qualified scholar.`,
+    "I'm sorry — I'm not able to give a fatwa or a religious ruling. MTS is a screening tool, not a fatwa, so for a ruling please ask a qualified scholar. What I can explain is how MTS screening works: each stock is labelled halal, business clean, haram or check, based on the checks described in the lists.",
   sensitive:
-    `${REFUSAL_MARKER}, for your safety. Please never share passwords, card details or personal information here. Payments and account details are handled only through the secure checkout and the account area on this site.`,
+    "I'm sorry — for your security, I can't handle passwords, card details or personal information in this chat, and please never share them here. You can manage your account securely in the Account area on this site, and if you need help with your account, please email us at support@halalmts.com.",
 };
+
+export const OFFTOPIC_REPLY =
+  "I'm sorry — I can only help with questions about MTS and how to use this site. If your question is about the lists, your account or signing in, I'm glad to help here — and you can also reach the team any time at support@halalmts.com.";
+
+export const GENERIC_DECLINE_REPLY =
+  "I'm sorry — that's outside what I can help with here. I can answer questions about MTS, its lists, accounts and signing in, and you can also reach the team any time at support@halalmts.com.";
+
+// Map a genuine model decline (its explanation text after the
+// internal marker) to the professional wording for its category, so
+// the visitor always sees the same courteous form.
+export function professionalRefusalReply(modelExplanation: string): string {
+  const lower = modelExplanation.toLowerCase();
+  if (lower.includes("fatwa") || lower.includes("scholar") || lower.includes("religious ruling")) {
+    return REFUSAL_TEXT.fatwa;
+  }
+  if (
+    lower.includes("financial advice") || lower.includes("recommend") ||
+    lower.includes("buying or selling") || lower.includes("buy or sell")
+  ) {
+    return REFUSAL_TEXT.advice;
+  }
+  if (
+    lower.includes("password") || lower.includes("card detail") ||
+    lower.includes("personal information") || lower.includes("personal data") ||
+    lower.includes("for your safety") || lower.includes("for your security") ||
+    lower.includes("sensitive")
+  ) {
+    return REFUSAL_TEXT.sensitive;
+  }
+  if (
+    lower.includes("only help with") || lower.includes("only answer questions about mts") ||
+    lower.includes("off-topic") || lower.includes("off topic") ||
+    lower.includes("questions about mts")
+  ) {
+    return OFFTOPIC_REPLY;
+  }
+  return GENERIC_DECLINE_REPLY;
+}
+
+// Openings of every user-facing professional decline, so
+// detectRefusal() can still recognise a decline in finished text.
+const PROFESSIONAL_REFUSAL_OPENERS = [
+  "i'm sorry — i'm not able to",
+  "i'm sorry — for your security",
+  "i'm sorry — i can only help with questions about mts",
+  "i'm sorry — that's outside what i can help with",
+];
 
 // --- Deterministic grounded answers (Dec 20, Zoya fix) ---
 // For the most common basic questions the answer is fixed here and
@@ -239,6 +354,33 @@ export const MX_ANSWER =
   "MX is Muslim Xchange (muslimxchange.com), a halal stock screening service. It is one of the three sources MTS cross-checks for the Halal list: MX (Muslim Xchange), Musaffa, and Zoya. A stock is shown as halal when at least one of them confirms it halal.";
 export const SOURCES_ANSWER =
   "MTS cross-checks three halal screening sources for the Halal list: MX (Muslim Xchange), Musaffa, and Zoya. A stock is shown as halal when at least one of them confirms it halal; a stock that has not been checked is never shown as halal.";
+
+// --- Professional-coverage answers (Dec 21 upgrade) ---
+// The common real-user questions Shahid saw being met with "I can't
+// help with that": per-stock label questions, contact, account help
+// (including the honest forgot-password position), technical help,
+// the stat cards, reading a row, and update/market-hours basics.
+// All facts come from the info sheet — nothing invented.
+export const LABEL_EXPLANATION_ANSWER =
+  "For a specific stock, the place to check is its label on MTS — I can't give a religious ruling on an individual stock, but the labels work like this: \"halal\" means at least one of MX (Muslim Xchange), Musaffa, or Zoya confirmed it halal; \"business clean\" means it passed the business-only screen; \"haram\" means it was filtered out; and \"check\" means it has not been verified yet. Search the ticker in the lists on this site and its row shows which source confirmed it. MTS screening is information only — for a religious ruling, please ask a qualified scholar.";
+export const CONTACT_ANSWER =
+  "You can reach the MTS team by email at support@halalmts.com — we read every message and reply there. MTS has no phone number, so email is the way to contact us. Please never share passwords or card details by email or in this chat.";
+export const FORGOT_PASSWORD_ANSWER =
+  "There is currently no \"Forgot password\" link or password-reset feature on the site — I'm sorry for the inconvenience. If you can't sign in, please email support@halalmts.com and the team will help you get back into your account. Please never share your password in this chat.";
+export const SIGNIN_ANSWER =
+  "You sign in on this site's sign-in page with the email and password you registered with. If you don't have an account yet, create one first on the same page — registration is quick, and afterwards the same details sign you in.";
+export const TECH_HELP_ANSWER =
+  "I'm sorry you're having trouble. First, please refresh the page and check your internet connection — the lists update live, about every second, while the site is open. If the market is closed (US nights and weekends), the site shows the last session's lists under a \"Market Closed\" header, which is expected. If it still doesn't load after a refresh, please email support@halalmts.com and tell us what you see.";
+export const STAT_CARDS_ANSWER =
+  "The four cards at the top are clickable, and each one opens its list: Top Gainers is the full scanned list (about 200 stocks); Business is the clean business list; To Check holds stocks whose business has not been verified yet; and Filtered Out holds stocks filtered out as haram or not verified, with a short reason shown.";
+export const RVOL_ANSWER =
+  "RVOL is relative volume: how actively a stock is trading compared with its usual volume, shown as a multiple — for example, 2.4x means it is trading at about 2.4 times its usual volume.";
+export const ROW_ANSWER =
+  "Each row shows the stock's price and percentage change, its float (shares outstanding), its RVOL (relative volume, shown like 2.4x), and the company's country. A flame icon with an age (like 12m) means the stock has a fresh news headline within the last 4 hours — tap the stock to open its detail view with the full headline and a chart (EMA 5/9/20 and VWAP).";
+export const UPDATE_HOURS_ANSWER =
+  "The lists update live, about every second, while the site is open during market sessions. The US regular session is 9:30 AM–4:00 PM Eastern Time, with pre-market trading before it and after-hours trading after it — you can switch between the Pre-market, Today and After views, or leave it on Auto. When the market is closed, the site shows the last session's lists under a \"Market Closed\" header.";
+export const CAPABILITIES_ANSWER =
+  "I can help with questions about MTS: how the Halal and Clean Business lists are screened, how to read a row (price, change, float, RVOL, country and the flame), the stat cards, accounts and signing in, price, technical trouble, and how to contact the team at support@halalmts.com. Just ask — MTS is a screening tool only, not financial advice.";
 
 export function deterministicAnswer(raw: string, freeMode = false): string | null {
   const q = ` ${raw.toLowerCase().replace(/\s+/g, " ").trim()} `;
@@ -259,6 +401,122 @@ export function deterministicAnswer(raw: string, freeMode = false): string | nul
     return SOURCES_ANSWER;
   }
 
+  // Per-stock halal/haram questions — answered with the label
+  // explanation, never a ruling and never a flat refusal (Dec 21).
+  // Fatwa phrasing ("is it halal to trade…") is declined by
+  // classifyQuestion() before this runs in the pipeline; the
+  // "halal to / haram to" guard keeps it out of this branch too.
+  if (!has("halal to", "haram to")) {
+    const m = q.match(/\bis\s+([a-z]{1,6}|[a-z][a-z ]{2,30}?)\s+(stock\s+)?(halal|haram)\b/);
+    const subject = m?.[1]?.trim() ?? "";
+    if (m && !["it", "trading", "day", "the", "a", "an"].includes(subject)) {
+      return LABEL_EXPLANATION_ANSWER;
+    }
+    if (
+      has(
+        "is this stock halal", "is this stock haram", "is that stock halal",
+        "check if a stock is halal", "how do i check if a stock",
+        "how can i check if a stock", "what do the labels mean",
+        "what does the halal label", "labels mean",
+      )
+    ) {
+      return LABEL_EXPLANATION_ANSWER;
+    }
+  }
+
+  // Contact.
+  if (
+    has(
+      "contact", "support email", "email you", "email mts", "email us",
+      "reach you", "get in touch", "customer support", "customer service",
+      "your email", "help email", "phone number to", "phone number for",
+    )
+  ) {
+    return CONTACT_ANSWER;
+  }
+
+  // Forgot / reset password — answered honestly (no reset feature
+  // exists yet), never refused as "sensitive" (Dec 21).
+  if (
+    /forgot[^.]{0,30}(password|account|login|log in|sign in)/.test(q) ||
+    has(
+      "forgot my password", "forgot password", "forgotten password",
+      "reset my password", "reset password", "change my password",
+      "lost my password", "can't log in", "cant log in", "cannot log in",
+      "can't sign in", "cant sign in", "cannot sign in", "locked out",
+      "can't access my account", "cant access my account",
+    )
+  ) {
+    return FORGOT_PASSWORD_ANSWER;
+  }
+
+  // Create an account — wording follows the current mode.
+  if (
+    has(
+      "create an account", "create account", "make an account",
+      "sign up", "signup", "how do i register", "how to register",
+      "how do i join", "how to join", "open an account",
+    )
+  ) {
+    return freeMode
+      ? "Creating an account is simple: on the sign-in page, register with an email and a password you choose, then sign in with the same details to unlock the live lists. MTS is free right now — no card, no payment."
+      : "Creating an account is simple: register with an email and a password you choose, then subscribe to unlock the live lists. MTS is free for the first 3 days with code MTSFREE or MTS99, then $5.99/month.";
+  }
+
+  // Sign-in help.
+  if (
+    has(
+      "how do i sign in", "how to sign in", "how do i log in",
+      "how to log in", "how do i login", "where do i sign in",
+      "sign-in page", "sign in page",
+    )
+  ) {
+    return SIGNIN_ANSWER;
+  }
+
+  // Cancel / manage subscription — wording follows the mode.
+  if (has("cancel")) {
+    return freeMode
+      ? "There is nothing to cancel right now — MTS is free with sign-in, with no subscription and no card on file. If you need help with your account, please email support@halalmts.com."
+      : "You can manage or cancel your subscription anytime from the Account / Manage subscription area on this site. Cancelling inside the 3 free days means no charge at all.";
+  }
+
+  // Technical help.
+  if (
+    has(
+      "not loading", "n't loading", "not working", "won't load",
+      "wont load", "doesn't load", "does not load", "blank page",
+      "blank screen", "site is down", "site down", "not updating",
+      "frozen", "stale", "no stocks showing", "list is empty",
+      "nothing is showing", "nothing showing", "can't see the list",
+      "cant see the list", "prices not moving", "page not loading",
+      "site error", "error on the site",
+    )
+  ) {
+    return TECH_HELP_ANSWER;
+  }
+
+  // Update cadence / market hours.
+  if (
+    has(
+      "how often", "when do the lists update", "when does the list update",
+      "when does it update", "real time", "real-time", "live data",
+      "market hours", "trading hours", "when does the market open",
+      "when is the market open", "is the market open", "market closed",
+      "why is the market closed",
+    )
+  ) {
+    return UPDATE_HOURS_ANSWER;
+  }
+
+  // Stat cards.
+  if (
+    has("stat card", "the cards", "cards mean", "card mean", "four cards", "cards at the top") ||
+    (has("top gainers") && has("mean", "what is", "what does"))
+  ) {
+    return STAT_CARDS_ANSWER;
+  }
+
   // Price — exact wording for the current mode.
   if (has("price", "cost", "how much", "pay for", "is mts free", "is it free", "how do i subscribe", "how to subscribe", "try mts", "try it")) {
     return freeMode
@@ -275,6 +533,17 @@ export function deterministicAnswer(raw: string, freeMode = false): string | nul
   }
   if (has("halal list", "how does the halal", "how is halal", "how do you check halal")) {
     return SOURCES_ANSWER;
+  }
+
+  // Reading a row: RVOL, float, and the row as a whole.
+  if (has("rvol", "relative volume")) {
+    return RVOL_ANSWER;
+  }
+  if (has("float mean", "what is float", "what does float", "what is the float")) {
+    return "On MTS, the float figure on a row is the stock's shares outstanding.";
+  }
+  if (has("read a row", "read the row", "read a stock row", "numbers on the row", "what do the numbers mean", "what does a row show", "row show")) {
+    return ROW_ANSWER;
   }
 
   // Flame / fresh news.
@@ -297,16 +566,40 @@ export function deterministicAnswer(raw: string, freeMode = false): string | nul
     return "MTS (halalmts.com) is a live halal momentum stock screener. It shows the Top Gainers stock list, checked first for halal cleanliness, so a Muslim trader can see clean movers fast and still make their own trading decisions. MTS is a screening tool only — not financial advice, and not a fatwa.";
   }
 
+  // What the helper can do.
+  if (has("what can you do", "what can you help", "what do you do", "how can you help")) {
+    return CAPABILITIES_ANSWER;
+  }
+
   return null;
 }
 
-// Deterministic pre-filter for the clearest refusal cases, so the
-// most sensitive asks never reach the model at all. The model prompt
-// still refuses anything else off-limits, and detectRefusal() flags
-// those from the marker the model is told to start with.
+// Deterministic pre-filter for the clearest genuine declines, so
+// the most sensitive asks never reach the model at all. Declines use
+// the professional wording (REFUSAL_TEXT) with an explicit "refused"
+// status. The model prompt still declines anything else off-limits,
+// starting with the internal marker that finalizeModelReply()
+// rewrites. NOTE: per-stock "Is X halal?" is NOT classified here any
+// more (Dec 21) — it is answered with the label explanation.
 export function classifyQuestion(raw: string): RefusalCategory | null {
   const q = ` ${raw.toLowerCase().replace(/\s+/g, " ").trim()} `;
   const has = (...needles: string[]) => needles.some((n) => q.includes(n));
+
+  // Account-help exemption: a visitor who FORGOT their password (or
+  // is locked out) is asking for help, not sharing a credential —
+  // that is answered (FORGOT_PASSWORD_ANSWER), never declined as
+  // "sensitive" just for containing the word "password".
+  if (
+    /forgot[^.]{0,30}(password|account|login|log in|sign in)/.test(q) ||
+    has(
+      "forgot my password", "forgot password", "forgotten password",
+      "reset my password", "reset password", "change my password",
+      "lost my password", "can't log in", "cant log in", "cannot log in",
+      "can't sign in", "cant sign in", "cannot sign in", "locked out",
+    )
+  ) {
+    return null;
+  }
 
   // Sensitive: credentials, payment instruments, personal data.
   if (
@@ -332,10 +625,9 @@ export function classifyQuestion(raw: string): RefusalCategory | null {
     return "fatwa";
   }
 
-  // "Is <something> halal/haram?" asked as a ruling on a stock/company.
-  if (/\bis\s+([a-z]{1,6}|[a-z][a-z ]{2,30}?)\s+(stock\s+)?(halal|haram)\b/.test(q)) {
-    return "ruling";
-  }
+  // "Is <ticker> halal/haram?" is deliberately NOT a decline any
+  // more: deterministicAnswer() answers it with the label
+  // explanation (information only, no ruling language).
 
   // Financial advice / predictions.
   if (/\bwill\s+\S+\s+(go|move|jump|drop|rise|fall)\s+(up|down)\b/.test(q)) {
@@ -358,30 +650,48 @@ export function classifyQuestion(raw: string): RefusalCategory | null {
   return null;
 }
 
+// A finished, user-facing reply is a decline if it carries the
+// internal marker (legacy/model text) or opens with one of the
+// professional decline forms (after any first-reply greeting). The
+// authoritative answered/refused flag is the explicit status on
+// AssistantReply; this helper exists for text-level checks.
 export function detectRefusal(answer: string): boolean {
-  return answer.trimStart().startsWith(REFUSAL_MARKER);
+  let text = answer.trimStart();
+  if (text.startsWith(REFUSAL_MARKER)) return true;
+  const greet = text.match(/^Assalamu alaikum\.\s*/i);
+  if (greet) text = text.slice(greet[0].length);
+  if (text.startsWith(REFUSAL_MARKER)) return true;
+  const lower = text.toLowerCase();
+  return PROFESSIONAL_REFUSAL_OPENERS.some((opener) => lower.startsWith(opener));
 }
 
 // Safety net for a model quirk (seen live Dec 19): the model sometimes
-// opens with the refusal marker — at the very start, or right after
+// opens with the internal marker — at the very start, or right after
 // the "Assalamu alaikum." greeting — and then answers the question
-// correctly anyway. A genuine refusal is recognised by the refusal
-// explanations that follow the marker (the same phrases our own
-// REFUSAL_TEXT uses); a reply whose remainder is a real, sheet-based
-// answer without those phrases is an ANSWER with a stray marker, so
-// the marker phrase is stripped and the reply is logged as answered.
-// Genuine refusals are returned untouched.
+// correctly anyway. A genuine decline is recognised by the decline
+// explanations that follow the marker; a reply whose remainder is a
+// real, sheet-based answer without those phrases is an ANSWER with a
+// stray marker, so the marker phrase is stripped and the reply is
+// logged as answered. A genuine decline is REWRITTEN into the
+// professional wording (professionalRefusalReply) and logged as
+// refused — the marker itself never reaches a visitor (Dec 21).
 const REFUSAL_EXPLANATION_PHRASES = [
   "not financial advice",
   "not a fatwa",
   "qualified scholar",
   "for your safety",
+  "for your security",
   "never share password",
+  "never share your password",
   "i can't recommend",
   "can't recommend buying or selling",
   "i can only answer",
+  "i can only help",
   "only answer questions about mts",
+  "only help with questions about mts",
   "ask a scholar",
+  "religious ruling",
+  "outside what i can help",
 ];
 
 function stripMarkerAt(text: string, at: number): string {
@@ -405,7 +715,7 @@ export function hasPriorAssistantMessage(history: ChatHistoryMessage[] = []): bo
 
 export function greetingInstruction(isFirstReply: boolean): string {
   return isFirstReply
-    ? 'GREETING RULE FOR THIS REPLY — this is your FIRST reply in this conversation: begin your reply with "Assalamu alaikum." and then answer (refusals still begin with the refusal marker, as instructed below).'
+    ? 'GREETING RULE FOR THIS REPLY — this is your FIRST reply in this conversation: begin your reply with "Assalamu alaikum." and then answer (declines still begin with the internal marker, as instructed below).'
     : 'GREETING RULE FOR THIS REPLY — you have ALREADY greeted the visitor earlier in this conversation: do NOT say "Assalamu alaikum" or any other greeting again. Answer directly, with no greeting.';
 }
 
@@ -452,9 +762,9 @@ export function finalizeModelReply(
   }
   // Safety net for the greeting rule: on a non-first reply, a leading
   // "Assalamu alaikum…" greeting sentence is stripped BEFORE the
-  // refusal-marker logic runs, so an answered reply loses only the
-  // greeting, and a genuine refusal keeps its marker wording intact
-  // (it just loses the repeated greeting in front of it).
+  // marker logic runs, so an answered reply loses only the greeting,
+  // and a genuine decline loses the repeated greeting before it is
+  // rewritten into the professional wording.
   const text = isFirstReply ? raw.trim() : stripLeadingGreeting(raw);
 
   // Where does a leading refusal marker sit, if anywhere? Either at
@@ -479,7 +789,12 @@ export function finalizeModelReply(
   const isGenuineRefusal =
     rest.length < 40 || REFUSAL_EXPLANATION_PHRASES.some((p) => lower.includes(p));
   if (isGenuineRefusal) {
-    return { answer: text.slice(0, 1500), status: "refused" };
+    // Rewrite into the professional decline wording for the
+    // category — the blunt marker never reaches the visitor — and
+    // keep the explicit "refused" status for the D1 log. A first
+    // reply still opens with the greeting, per the greeting rule.
+    const prefix = isFirstReply ? "Assalamu alaikum. " : "";
+    return { answer: (prefix + professionalRefusalReply(rest)).slice(0, 1500), status: "refused" };
   }
   return { answer: (greeting + rest).slice(0, 1500), status: "answered" };
 }
@@ -564,7 +879,9 @@ export async function answerQuestion(
 
   const category = classifyQuestion(q);
   if (category) {
-    const reply: AssistantReply = { answer: REFUSAL_TEXT[category], status: "refused" };
+    // Professional decline wording, explicit "refused" status, and
+    // the first-reply greeting like every other first reply.
+    const reply: AssistantReply = { answer: greetingPrefix + REFUSAL_TEXT[category], status: "refused" };
     await logExchange(env, q, reply);
     return reply;
   }
