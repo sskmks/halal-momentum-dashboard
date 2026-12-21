@@ -152,10 +152,12 @@ export default {
     const billing = await handleBilling(request, env, url);
     if (billing) return billing;
     // "Ask MTS" helper chat: deliberately BEFORE the paywall gate —
-    // Shahid wants it available to visitors AND subscribers. It only
-    // answers MTS basics from a fixed info sheet (assistant.ts) and
-    // logs every exchange to D1. Not part of the Actions map, so the
-    // paywall/token rules for data actions never apply to it.
+    // Shahid wants it available to visitors AND subscribers. It
+    // answers MTS basics from a fixed info sheet, stock questions
+    // from the site's own live scan, and general questions
+    // (assistant.ts), and logs every exchange to D1. Not part of
+    // the Actions map, so the paywall/token rules for data actions
+    // never apply to it.
     if (url.pathname === "/api/askMts" && request.method === "POST") {
       let body: { question?: unknown; history?: unknown } = {};
       try {

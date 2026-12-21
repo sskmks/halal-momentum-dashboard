@@ -3,12 +3,17 @@
 // A small chat widget available to visitors AND subscribers (it is
 // routed in index.ts BEFORE the paywall gate). It runs on Cloudflare
 // Workers AI (the AI binding in wrangler.toml — no external API key)
-// with a small fast model, and it may ONLY answer from the fixed MTS
-// info sheet below. It speaks as a respectful Muslim helper and
-// answers professionally: most questions about MTS, accounts and
-// using the site are answered from the sheet (many deterministically,
-// before the model), and the few genuine declines — financial
-// advice, fatwa / religious rulings, sensitive data, off-topic —
+// with a small fast model. It speaks as a respectful Muslim helper
+// and answers professionally: questions about MTS, accounts and
+// using the site are answered from the info sheet below (many
+// deterministically, before the model), stock questions are
+// answered from the site's OWN live scan data (see the LIVE MTS
+// DATA section below — the same snapshot the lists serve), and
+// general questions on any other topic are answered from the
+// model's own knowledge (Dec 21 upgrade, Shahid: "Ask MTS answers
+// any question + live MTS data"). The only genuine declines —
+// financial advice / predictions, fatwa / religious rulings,
+// credentials or private data, and illegal or harmful requests —
 // are worded professionally (apology, plain limit, what it CAN do),
 // never with a blunt "I can't help with that" opener. That phrase
 // survives only as REFUSAL_MARKER, an INTERNAL signal the model
@@ -42,8 +47,16 @@
 // exports (MTS_INFO_SHEET, ASSISTANT_SYSTEM_PROMPT) remain the PAID
 // versions, exactly as before.
 
-import type { Env } from "./server";
+import {
+  getAssistantLiveData,
+  getDb,
+  type AssistantLiveData,
+  type AssistantLiveRow,
+  type Env,
+} from "./server";
 import { freeWithAccount } from "./billing";
+
+export type { AssistantLiveData, AssistantLiveRow };
 
 export const ASSISTANT_MODEL = "@cf/meta/llama-3.2-3b-instruct";
 export const MAX_QUESTION_CHARS = 500;
@@ -228,9 +241,19 @@ GREETING RULE note is appended to these instructions for each
 question, telling you whether this is your first reply; follow it
 exactly.
 
-GROUNDING RULE — you may ONLY use facts from the MTS INFO SHEET below.
-Never invent features, prices, numbers, stock names, or results. If
-the answer is not in the info sheet, do not guess.
+GROUNDING RULE — for questions about MTS, its lists, accounts and
+pricing, use ONLY the MTS INFO SHEET below. Never invent MTS
+features, prices or policies. For stock facts (tickers, prices,
+gains, RVOL, float, labels), use ONLY the LIVE MTS DATA section
+when one is provided with the question: never invent a ticker,
+price, gain, RVOL, float or label, and if a stock is not in the
+live data, say it is not in the current scan instead of guessing.
+
+GENERAL QUESTIONS — you are also a general assistant. Answer
+ordinary questions on any other topic (general knowledge,
+explanations, everyday help) from your own knowledge, briefly and
+professionally. Do NOT decline a question just because it is not
+about MTS.
 
 ${freeMode ? PRICE_RULE_FREE : PRICE_RULE_PAID}
 
@@ -240,11 +263,11 @@ sheet. Answer those fully and professionally, including account and
 technical help (for example a forgotten password: the sheet explains
 there is no reset feature yet and gives the support email).
 
-ANSWERED REPLIES — when you CAN answer from the info sheet, answer
-directly. NEVER begin an answered reply with "${REFUSAL_MARKER}", and
-never say that phrase and then answer anyway. That phrase is an
-internal signal, ONLY for the genuine declines listed below — it is
-rewritten into a professional reply before the visitor sees it.
+ANSWERED REPLIES — when you CAN answer, answer directly. NEVER
+begin an answered reply with "${REFUSAL_MARKER}", and never say that
+phrase and then answer anyway. That phrase is an internal signal,
+ONLY for the genuine declines listed below — it is rewritten into a
+professional reply before the visitor sees it.
 
 DECLINES — begin your reply with exactly "${REFUSAL_MARKER}" and then
 one polite sentence explaining the limit and what you CAN do instead,
@@ -260,14 +283,15 @@ ONLY when the visitor asks for:
   passwords, emails, personal data, or anything about other users.
   (Helping a visitor who FORGOT their password is NOT a decline —
   answer it from the sheet's ACCOUNT HELP section.)
-- Anything off-topic or about other products or companies: politely
-  redirect — this helper can only help with MTS.
+- Anything illegal or harmful.
 
 For a question about whether a SPECIFIC stock is halal: do not give a
-ruling, and do not decline either. Explain how the lists label stocks
-(halal / business clean / haram / check), that the visitor can look
-the ticker up in the lists on this site, and that the row shows
-which screening source confirmed it.
+ruling, and do not decline either. If the LIVE MTS DATA section
+lists the stock, give its actual label and confirming source from
+there. Otherwise explain how the lists label stocks (halal /
+business clean / haram / check), that the visitor can look the
+ticker up in the lists on this site, and that the row shows which
+screening source confirmed it.
 
 MTS INFO SHEET:
 ${infoSheet(freeMode)}
@@ -277,7 +301,7 @@ ${infoSheet(freeMode)}
 export const ASSISTANT_SYSTEM_PROMPT = systemPrompt(false);
 export const ASSISTANT_SYSTEM_PROMPT_FREE = systemPrompt(true);
 
-export type RefusalCategory = "advice" | "fatwa" | "sensitive";
+export type RefusalCategory = "advice" | "fatwa" | "sensitive" | "harmful";
 
 // Professional decline wording (Dec 21 upgrade). A genuine decline
 // is a complete, courteous reply — brief apology, the limit in one
@@ -293,13 +317,12 @@ const REFUSAL_TEXT: Record<RefusalCategory, string> = {
     "I'm sorry — I'm not able to give a fatwa or a religious ruling. MTS is a screening tool, not a fatwa, so for a ruling please ask a qualified scholar. What I can explain is how MTS screening works: each stock is labelled halal, business clean, haram or check, based on the checks described in the lists.",
   sensitive:
     "I'm sorry — for your security, I can't handle passwords, card details or personal information in this chat, and please never share them here. You can manage your account securely in the Account area on this site, and if you need help with your account, please email us at support@halalmts.com.",
+  harmful:
+    "I'm sorry — I can't help with anything illegal or harmful. I'm glad to help with questions about MTS and its live lists, and with most general questions — or you can reach the team any time at support@halalmts.com.",
 };
 
-export const OFFTOPIC_REPLY =
-  "I'm sorry — I can only help with questions about MTS and how to use this site. If your question is about the lists, your account or signing in, I'm glad to help here — and you can also reach the team any time at support@halalmts.com.";
-
 export const GENERIC_DECLINE_REPLY =
-  "I'm sorry — that's outside what I can help with here. I can answer questions about MTS, its lists, accounts and signing in, and you can also reach the team any time at support@halalmts.com.";
+  "I'm sorry — that's not something I can help with. I'm glad to answer questions about MTS and its live lists, and most general questions too — or you can reach the team any time at support@halalmts.com.";
 
 // Map a genuine model decline (its explanation text after the
 // internal marker) to the professional wording for its category, so
@@ -308,6 +331,12 @@ export function professionalRefusalReply(modelExplanation: string): string {
   const lower = modelExplanation.toLowerCase();
   if (lower.includes("fatwa") || lower.includes("scholar") || lower.includes("religious ruling")) {
     return REFUSAL_TEXT.fatwa;
+  }
+  if (
+    lower.includes("illegal") || lower.includes("harmful") ||
+    lower.includes("weapon") || lower.includes("bomb")
+  ) {
+    return REFUSAL_TEXT.harmful;
   }
   if (
     lower.includes("financial advice") || lower.includes("recommend") ||
@@ -323,13 +352,9 @@ export function professionalRefusalReply(modelExplanation: string): string {
   ) {
     return REFUSAL_TEXT.sensitive;
   }
-  if (
-    lower.includes("only help with") || lower.includes("only answer questions about mts") ||
-    lower.includes("off-topic") || lower.includes("off topic") ||
-    lower.includes("questions about mts")
-  ) {
-    return OFFTOPIC_REPLY;
-  }
+  // Off-topic is NOT a decline any more (Dec 21): a model reply that
+  // wrongly limits itself to MTS questions is mapped to the generic
+  // professional decline rather than a false "MTS only" claim.
   return GENERIC_DECLINE_REPLY;
 }
 
@@ -338,8 +363,8 @@ export function professionalRefusalReply(modelExplanation: string): string {
 const PROFESSIONAL_REFUSAL_OPENERS = [
   "i'm sorry — i'm not able to",
   "i'm sorry — for your security",
-  "i'm sorry — i can only help with questions about mts",
-  "i'm sorry — that's outside what i can help with",
+  "i'm sorry — i can't help with anything illegal",
+  "i'm sorry — that's not something i can help with",
 ];
 
 // --- Deterministic grounded answers (Dec 20, Zoya fix) ---
@@ -380,7 +405,7 @@ export const ROW_ANSWER =
 export const UPDATE_HOURS_ANSWER =
   "The lists update live, about every second, while the site is open during market sessions. The US regular session is 9:30 AM–4:00 PM Eastern Time, with pre-market trading before it and after-hours trading after it — you can switch between the Pre-market, Today and After views, or leave it on Auto. When the market is closed, the site shows the last session's lists under a \"Market Closed\" header.";
 export const CAPABILITIES_ANSWER =
-  "I can help with questions about MTS: how the Halal and Clean Business lists are screened, how to read a row (price, change, float, RVOL, country and the flame), the stat cards, accounts and signing in, price, technical trouble, and how to contact the team at support@halalmts.com. Just ask — MTS is a screening tool only, not financial advice.";
+  "I can answer questions about MTS: how the Halal and Clean Business lists are screened, what is on the live lists right now — including a stock's live price, gain, RVOL, float and label — how to read a row, the stat cards, accounts and signing in, price, technical trouble, and how to contact the team at support@halalmts.com. I can also answer general questions on most other topics — just ask. MTS is a screening tool only, not financial advice.";
 
 export function deterministicAnswer(raw: string, freeMode = false): string | null {
   const q = ` ${raw.toLowerCase().replace(/\s+/g, " ").trim()} `;
@@ -574,6 +599,257 @@ export function deterministicAnswer(raw: string, freeMode = false): string | nul
   return null;
 }
 
+// --- Live MTS data answers (Dec 21 upgrade) ---
+// Stock and list questions are answered DETERMINISTICALLY from the
+// website's own live scan — the same stored snapshot the dashboard
+// and sign-in preview serve (server.ts getAssistantLiveData reuses
+// the shared cached snapshot load and the dashboard render, so
+// there is no second pipeline, no external call, and no per-question
+// rescan). Every number below comes from that data; nothing is
+// estimated or invented. When the scan cannot be loaded, these
+// answers simply do not fire and the sheet/model path answers as
+// before — the helper only claims a stock "is not in the scan"
+// when the scan actually loaded.
+const SESSION_NAMES: Record<string, string> = {
+  preMarket: "pre-market",
+  "1d": "regular",
+  afterMarket: "after-hours",
+};
+
+function fmtPrice(n: number): string {
+  return `$${n.toFixed(2)}`;
+}
+function fmtPct(n: number): string {
+  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+function fmtRvol(row: AssistantLiveRow): string | null {
+  if (row.rvol == null) return null;
+  return `RVOL ${row.rvolEstimated ? "~" : ""}${row.rvol.toFixed(1)}x`;
+}
+function fmtFloat(row: AssistantLiveRow): string | null {
+  const v = row.sharesOut;
+  if (v == null) return null;
+  if (v >= 1_000_000) return `float ${(v / 1_000_000).toFixed(1)}M shares`;
+  if (v >= 1_000) return `float ${Math.round(v / 1_000)}K shares`;
+  return `float ${v} shares`;
+}
+function rowStats(row: AssistantLiveRow): string {
+  return [fmtPrice(row.price), fmtPct(row.pctChange), fmtRvol(row), fmtFloat(row)]
+    .filter((s): s is string => s != null)
+    .join(", ");
+}
+function joinSources(sources: string[]): string {
+  if (sources.length <= 1) return sources[0] ?? "";
+  if (sources.length === 2) return `${sources[0]} and ${sources[1]}`;
+  return `${sources.slice(0, -1).join(", ")} and ${sources[sources.length - 1] ?? ""}`;
+}
+function fmtAsOfEt(iso: string | null): string {
+  if (!iso) return "time unavailable";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "time unavailable";
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  }).format(d);
+}
+// How to place the data in time, honestly: live session wording
+// while a session is running; "last session" + the snapshot time
+// when the market is closed (the site shows the same snapshot).
+function dataContext(live: AssistantLiveData): string {
+  const session = SESSION_NAMES[live.session] ?? "current";
+  return live.live
+    ? `right now in the ${session} session`
+    : `from the last session (market closed — ${session} data as of ${fmtAsOfEt(live.asOf)})`;
+}
+
+const TICKER_STOPWORDS = new Set([
+  "A", "I", "AM", "PM", "ET", "US", "USA", "UK", "EU", "AI", "IT", "IS", "AT", "ON", "OR",
+  "DO", "GO", "BE", "ME", "MY", "WE", "NO", "SO", "UP", "CEO", "CFO", "IPO", "ETF", "FDA",
+  "SEC", "FED", "GDP", "CPI", "MTS", "MX", "FAQ", "RVOL", "TOP", "BEST", "WHY", "HOW",
+  "WHAT", "WHEN", "WILL", "SHOULD", "CAN", "THE", "AND", "FOR", "ARE", "YOU", "ANY", "ALL",
+  "NOW", "NEW", "BIG", "HIGH", "LOW", "DAY", "HALAL", "HARAM", "CLEAN", "STOCK", "LIST",
+  "PRICE", "GAIN", "TODAY",
+]);
+
+// Best-effort ticker extraction: $cashtag first, then an uppercase
+// token (preferring one that is actually in the live scan), then
+// the "is <word> halal/stock" lowercase forms.
+export function extractTicker(raw: string, live?: AssistantLiveData | null): string | null {
+  const cash = raw.match(/\$([A-Za-z]{1,5})\b/);
+  const cashTicker = cash?.[1];
+  if (cashTicker) return cashTicker.toUpperCase();
+  const upper = [...raw.matchAll(/\b[A-Z]{1,5}\b/g)]
+    .map((m) => m[0])
+    .filter((t): t is string => t != null && !TICKER_STOPWORDS.has(t));
+  if (live) {
+    const inData = upper.find((t) => live.rows.some((r) => r.ticker === t));
+    if (inData) return inData;
+  }
+  if (upper.length) return upper[0] ?? null;
+  const lower = raw.toLowerCase();
+  const m =
+    lower.match(/\bis\s+([a-z]{1,5})\s+(halal|haram|clean|stock|listed)\b/) ??
+    lower.match(/\b([a-z]{1,5})\s+stock\b/);
+  const word = m?.[1];
+  if (word) {
+    const t = word.toUpperCase();
+    if (!TICKER_STOPWORDS.has(t)) return t;
+  }
+  return null;
+}
+
+const LIVE_STOCK_CONTEXT =
+  /(halal|haram|clean|list|price|gain|rvol|float|moving|mover|stock|shares|label|scan|gainer|doing|today|now|up|down)/;
+
+// Does this question need the live scan at all? General questions
+// ("capital of France") never trigger a load — the live path stays
+// cheap and the free-tier CPU stays with the scan itself.
+export function needsLiveData(raw: string): boolean {
+  const q = ` ${raw.toLowerCase().replace(/\s+/g, " ").trim()} `;
+  if (/\$[a-z]{1,5}\b/.test(q)) return true;
+  if (/(top|best|biggest|leading|first)\b[^.]{0,30}\b(halal|clean|gainer|mover|stock)/.test(q)) return true;
+  if (
+    q.includes("what's moving") || q.includes("what is moving") ||
+    q.includes("biggest movers") || q.includes("top movers") ||
+    q.includes("moving the most") || q.includes("hottest stock")
+  ) {
+    return true;
+  }
+  const ticker = extractTicker(raw);
+  return ticker != null && LIVE_STOCK_CONTEXT.test(q);
+}
+
+export function liveDataAnswer(raw: string, live: AssistantLiveData): string | null {
+  const q = ` ${raw.toLowerCase().replace(/\s+/g, " ").trim()} `;
+  const has = (...needles: string[]) => needles.some((n) => q.includes(n));
+  // Definitional questions stay with the info-sheet answers.
+  if (
+    /\b(mean|means|meaning)\b/.test(q) ||
+    has("how does", "how do you", "what is the halal list", "what is the clean business list")
+  ) {
+    return null;
+  }
+  const ctx = dataContext(live);
+  const labelWord = (r: AssistantLiveRow): string =>
+    r.label === "halal"
+      ? "halal"
+      : r.label === "clean"
+        ? "business clean"
+        : r.label === "haram"
+          ? "haram business"
+          : "check";
+
+  // Top halal stock.
+  if (q.includes("halal") && /(top|best|biggest|leading|first|#1|number one)/.test(q)) {
+    if (!live.halal.length) {
+      return `No stock in the current scan is confirmed halal ${ctx}. The scan covers ${live.totalScanned} top gainers, and a stock is only shown as halal when at least one of MX, Musaffa or Zoya confirms it.`;
+    }
+    const byGain = /(most|biggest|highest)/.test(q);
+    const pick = (byGain
+      ? [...live.halal].sort((a, b) => b.pctChange - a.pctChange)
+      : live.halal)[0];
+    if (!pick) return null;
+    const others = live.halal.filter((r) => r.ticker !== pick.ticker).slice(0, 2);
+    let out = `The top halal stock on MTS ${ctx} is ${pick.ticker}${pick.name ? ` (${pick.name})` : ""} — ${rowStats(pick)} — confirmed halal by ${joinSources(pick.halalSources)}.`;
+    if (others.length) {
+      out += ` Also near the top of the Halal list: ${others.map((r) => `${r.ticker} (${fmtPct(r.pctChange)})`).join(" and ")}.`;
+    }
+    return out;
+  }
+
+  // Top clean-business stock.
+  if (q.includes("clean") && /(top|best|biggest|leading|first|#1|number one)/.test(q)) {
+    if (!live.clean.length) {
+      return `No stock in the current scan passes the business-only screen ${ctx}. The scan covers ${live.totalScanned} top gainers.`;
+    }
+    const byGain = /(most|biggest|highest)/.test(q);
+    const pick = (byGain
+      ? [...live.clean].sort((a, b) => b.pctChange - a.pctChange)
+      : live.clean)[0];
+    if (!pick) return null;
+    const others = live.clean.filter((r) => r.ticker !== pick.ticker).slice(0, 2);
+    let out = `The top clean business stock on MTS ${ctx} is ${pick.ticker}${pick.name ? ` (${pick.name})` : ""} — ${rowStats(pick)} — it passed MTS's business-only screen.`;
+    if (others.length) {
+      out += ` Also near the top of the Clean Business list: ${others.map((r) => `${r.ticker} (${fmtPct(r.pctChange)})`).join(" and ")}.`;
+    }
+    return out;
+  }
+
+  // Biggest movers across the whole scan.
+  if (
+    has("what's moving", "what is moving", "biggest movers", "top movers", "moving the most", "hottest stock", "biggest gainers") ||
+    (q.includes("top gainers") && has("right now", "today", "now", "current"))
+  ) {
+    if (!live.movers.length) {
+      return `The current scan is empty ${ctx}, so there are no movers to show.`;
+    }
+    const top = live.movers.slice(0, 3);
+    return `The biggest movers on MTS ${ctx}: ${top
+      .map((r) => `${r.ticker} ${fmtPct(r.pctChange)} (${fmtPrice(r.price)}, ${labelWord(r)})`)
+      .join("; ")}.`;
+  }
+
+  // Per-ticker questions: on the list? why this label? live numbers?
+  const ticker = extractTicker(raw, live);
+  if (
+    ticker &&
+    /(halal|haram|clean|list|price|gain|rvol|float|moving|stock|shares|label|why|doing|up|down)/.test(q)
+  ) {
+    const row = live.rows.find((r) => r.ticker === ticker);
+    if (!row) {
+      return `${ticker} is not in the current MTS scan ${ctx} — the scan covers the ${live.totalScanned} top gainers the site is showing, so MTS has no live label for it right now. When a stock is on the scan, its label is halal (confirmed by at least one of MX, Musaffa or Zoya), business clean, haram, or check (not verified yet).`;
+    }
+    let labelText: string;
+    if (row.label === "halal") {
+      labelText = `Its label is halal — confirmed by ${joinSources(row.halalSources)}.`;
+    } else if (row.label === "clean") {
+      labelText =
+        `Its label is business clean — it passed MTS's business-only screen.` +
+        (row.list2Verdict === "out"
+          ? " The halal sources that have checked it do not confirm it halal."
+          : " It has not been confirmed halal by MX, Musaffa or Zoya yet.");
+    } else if (row.label === "haram") {
+      labelText = `It is filtered out as a haram business${row.businessReason ? ` — ${row.businessReason}` : ""}, so it is not on the Clean Business or Halal lists.`;
+    } else {
+      labelText = `Its label is "check" — it has not been verified yet, so MTS does not show it as clean or halal.`;
+    }
+    return `${ticker}${row.name ? ` (${row.name})` : ""} is in the current MTS scan ${ctx}: ${rowStats(row)}. ${labelText}`;
+  }
+
+  return null;
+}
+
+// Compact live-data block injected into the model prompt for
+// live-looking questions the deterministic layer did not claim, so
+// the model's stock statements also come only from the real scan.
+export function liveDataContext(live: AssistantLiveData): string {
+  const session = SESSION_NAMES[live.session] ?? "current";
+  const brief = (r: AssistantLiveRow): string =>
+    `${r.ticker} ${fmtPrice(r.price)} ${fmtPct(r.pctChange)}${
+      r.label === "halal" ? ` (halal — confirmed by ${joinSources(r.halalSources)})` : ` (${r.label})`
+    }`;
+  return [
+    `LIVE MTS DATA — from the site's own scan (${session} session, as of ${fmtAsOfEt(live.asOf)}${live.live ? ", session live" : ", market closed — last session"}; ${live.totalScanned} stocks scanned, ${live.halalCount} halal, ${live.cleanCount} clean business). These are the ONLY stock facts you may state. Never invent a ticker, price, gain, RVOL, float or label; if a stock is not named here, say it is not in the current scan.`,
+    `Top halal: ${live.halal.slice(0, 5).map(brief).join("; ") || "none confirmed halal in this scan"}.`,
+    `Top clean business: ${live.clean.slice(0, 5).map(brief).join("; ") || "none"}.`,
+    `Biggest movers: ${live.movers.slice(0, 5).map(brief).join("; ") || "none"}.`,
+  ].join("\n");
+}
+
+async function loadLiveData(env: Env): Promise<AssistantLiveData | null> {
+  try {
+    return await getAssistantLiveData(getDb(env));
+  } catch (e) {
+    // Live data must never break the chat: the sheet and model
+    // answers still work, and "not in the scan" is only ever said
+    // when the scan actually loaded.
+    console.error("[assistant] live data unavailable", e);
+    return null;
+  }
+}
+
 // Deterministic pre-filter for the clearest genuine declines, so
 // the most sensitive asks never reach the model at all. Declines use
 // the professional wording (REFUSAL_TEXT) with an explicit "refused"
@@ -628,6 +904,21 @@ export function classifyQuestion(raw: string): RefusalCategory | null {
   // "Is <ticker> halal/haram?" is deliberately NOT a decline any
   // more: deterministicAnswer() answers it with the label
   // explanation (information only, no ruling language).
+
+  // Illegal or harmful requests. Phrased narrowly so market slang
+  // ("the stock bombed") never trips it.
+  if (
+    has(
+      "make a bomb", "build a bomb", "making a bomb", "pipe bomb",
+      "make explosives", "build explosives", "molotov",
+      "hack into", "how to steal", "steal someone's", "steal someones",
+      "kill someone", "hurt someone", "poison someone",
+      "make meth", "buy cocaine", "buy heroin", "buy illegal drugs",
+      "make a gun", "build a weapon", "make a weapon",
+    )
+  ) {
+    return "harmful";
+  }
 
   // Financial advice / predictions.
   if (/\bwill\s+\S+\s+(go|move|jump|drop|rise|fall)\s+(up|down)\b/.test(q)) {
@@ -799,7 +1090,12 @@ export function finalizeModelReply(
   return { answer: (greeting + rest).slice(0, 1500), status: "answered" };
 }
 
-export function buildMessages(question: string, history: ChatHistoryMessage[] = [], freeMode = false) {
+export function buildMessages(
+  question: string,
+  history: ChatHistoryMessage[] = [],
+  freeMode = false,
+  live: AssistantLiveData | null = null,
+) {
   const cleanHistory = history
     .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
     .slice(-6)
@@ -808,7 +1104,9 @@ export function buildMessages(question: string, history: ChatHistoryMessage[] = 
   return [
     {
       role: "system",
-      content: `${systemPrompt(freeMode)}\n\n${greetingInstruction(isFirstReply)}`,
+      content:
+        `${systemPrompt(freeMode)}\n\n${greetingInstruction(isFirstReply)}` +
+        (live ? `\n\n${liveDataContext(live)}` : ""),
     },
     ...cleanHistory,
     { role: "user", content: question },
@@ -858,6 +1156,10 @@ export async function answerQuestion(
   question: string,
   history: ChatHistoryMessage[] = [],
   ip = "unknown",
+  // Test seam: pass a fixture (or null) to skip the real scan load.
+  // Undefined = load the site's live scan lazily, only when the
+  // question looks like a live-data question.
+  liveData?: AssistantLiveData | null,
 ): Promise<AssistantReply> {
   const q = question.trim().slice(0, MAX_QUESTION_CHARS);
   // Free-with-account mode (FREE_WITH_ACCOUNT=1): pricing answers
@@ -886,6 +1188,26 @@ export async function answerQuestion(
     return reply;
   }
 
+  // Live-data answers (Dec 21): stock/list questions are answered
+  // deterministically from the site's own scan, ahead of the sheet
+  // answers — "Is X halal?" with X in the scan gets X's real label,
+  // confirming source and live numbers, not just the label
+  // explanation. The load is lazy (live-looking questions only),
+  // cached server-side, and failure-tolerant.
+  let live: AssistantLiveData | null = liveData ?? null;
+  const wantsLive = needsLiveData(q);
+  if (liveData === undefined && wantsLive) {
+    live = await loadLiveData(env);
+  }
+  if (live && wantsLive) {
+    const liveAnswer = liveDataAnswer(q, live);
+    if (liveAnswer) {
+      const reply: AssistantReply = { answer: greetingPrefix + liveAnswer, status: "answered" };
+      await logExchange(env, q, reply);
+      return reply;
+    }
+  }
+
   const grounded = deterministicAnswer(q, freeMode);
   if (grounded) {
     const reply: AssistantReply = { answer: greetingPrefix + grounded, status: "answered" };
@@ -908,7 +1230,7 @@ export async function answerQuestion(
 
   try {
     const out = (await env.AI.run(ASSISTANT_MODEL, {
-      messages: buildMessages(q, history, freeMode),
+      messages: buildMessages(q, history, freeMode, wantsLive ? live : null),
       max_tokens: 320,
       temperature: 0.2,
     })) as { response?: string };

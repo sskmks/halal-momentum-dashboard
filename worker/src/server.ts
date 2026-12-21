@@ -3300,6 +3300,97 @@ export async function getSigninPreview(db: Db): Promise<SigninPreview> {
   return previewRowsFromDashboard(buildDashboardFromSnapshot(snap));
 }
 
+// ---------- Ask MTS live data ----------
+//
+// The Ask MTS helper (assistant.ts) answers stock questions from
+// the SAME stored snapshot the dashboard and the sign-in preview
+// serve — no second data pipeline and no extra upstream fetches:
+// the snapshot read is the shared, cached loadSnapshotShared(),
+// and the rows come from buildDashboardFromSnapshot(), the exact
+// render the lists on screen use, so a helper answer can never
+// disagree with the site. Rows are trimmed to the fields the
+// helper may quote (price, gain, RVOL, float, label + sources).
+export type AssistantLiveLabel = "halal" | "clean" | "haram" | "check";
+export interface AssistantLiveRow {
+  ticker: string;
+  name: string;
+  price: number;
+  pctChange: number;
+  rvol: number | null;
+  rvolEstimated: boolean;
+  sharesOut: number | null;
+  label: AssistantLiveLabel;
+  halalSources: ("MX" | "Musaffa" | "Zoya")[];
+  list2Verdict: "halal" | "out" | "check";
+  businessStatus: string;
+  businessReason: string;
+  list2Reason: string;
+}
+export interface AssistantLiveData {
+  asOf: string | null;
+  /** Webull rank session code: "preMarket" | "1d" | "afterMarket". */
+  session: string;
+  /** True while any ranking session is live (Mon–Fri 4 AM–8 PM ET). */
+  live: boolean;
+  marketOpen: boolean;
+  totalScanned: number;
+  halalCount: number;
+  cleanCount: number;
+  /** Halal list in the site's own (Webull ranking) order. */
+  halal: AssistantLiveRow[];
+  /** Clean-business rows in the site's own order. */
+  clean: AssistantLiveRow[];
+  /** Top 10 rows by percentage gain in the current scan. */
+  movers: AssistantLiveRow[];
+  /** Every scanned row, for per-ticker lookups. */
+  rows: AssistantLiveRow[];
+}
+
+// Same priority as the client's status label (and previewLabel):
+// halal verdict first, then the business screen; anything else is
+// "check" (not verified yet).
+function assistantLabel(r: { list2Verdict: string; businessStatus: string }): AssistantLiveLabel {
+  if (r.list2Verdict === "halal") return "halal";
+  if (r.businessStatus === "clean") return "clean";
+  if (r.businessStatus === "haram") return "haram";
+  return "check";
+}
+
+export async function getAssistantLiveData(db: Db): Promise<AssistantLiveData> {
+  await ensureCachesLoaded(db).catch(() => undefined);
+  const snap = await loadSnapshotShared(db);
+  const dash = buildDashboardFromSnapshot(snap);
+  const toRow = (r: (typeof dash.rows)[number]): AssistantLiveRow => ({
+    ticker: r.ticker,
+    name: r.name,
+    price: r.price,
+    pctChange: r.pctChange,
+    rvol: r.displayRvol,
+    rvolEstimated: r.displayRvolEstimated,
+    sharesOut: r.displaySharesOut,
+    label: assistantLabel(r),
+    halalSources: r.halalSources,
+    list2Verdict: r.list2Verdict,
+    businessStatus: r.businessStatus,
+    businessReason: r.businessReason,
+    list2Reason: r.list2Reason,
+  });
+  const rows = dash.rows.map(toRow);
+  return {
+    asOf: dash.asOf,
+    session: dash.session,
+    live: dash.live,
+    marketOpen: dash.marketOpen,
+    totalScanned: rows.length,
+    halalCount: dash.list2PassCount,
+    cleanCount: dash.cleanCount,
+    halal: dash.list2Gainers.map(toRow),
+    clean: rows.filter((r) => r.businessStatus === "clean"),
+    movers: [...rows].sort((a, b) => b.pctChange - a.pctChange).slice(0, 10),
+    rows,
+  };
+}
+
 async function readDashboard(ctx: Ctx) {
   await ensureCachesLoaded(ctx.db).catch(() => undefined);
   const snap = await loadSnapshotShared(ctx.db);
