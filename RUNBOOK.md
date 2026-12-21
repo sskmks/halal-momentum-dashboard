@@ -135,6 +135,19 @@ gone. Check the deployed version's bindings instead.
   client-side from the dashboard rows, no extra fetch, no server
   change. Detail-sheet badges follow the active side.
 
+## Owner-only lock (added Dec 21, 2026 — Shahid's order)
+
+- `OWNER_ONLY_LOCK = true` in `worker/src/billing.ts`: the site is
+  closed to everyone except the owner account (`OWNER_EMAIL`) while
+  Shahid fixes some problems. Non-owners cannot log in or register
+  (403 + closed message, before any user/session is created), a
+  signed-in non-owner sees a closed screen, and every data route
+  (dashboard actions, Ask MTS, sign-in preview, billing) 403s for
+  them. The owner uses the site exactly as before. NOTHING is
+  deleted — accounts, sessions and data are untouched.
+- **To reopen the site: set `OWNER_ONLY_LOCK = false`** (one line in
+  `billing.ts`), commit, push — Workers Builds does the rest.
+
 ## Post-deploy verification checklist (run after ANY deploy)
 
 1. `GET https://halalmts.com/api/auth/me`,
