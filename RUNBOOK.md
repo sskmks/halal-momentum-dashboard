@@ -90,7 +90,17 @@ gone. Check the deployed version's bindings instead.
   site's halal tab — MX (Muslim Xchange), Musaffa, and Zoya
   (zoya.finance, NOT Zawya) — and source questions are answered
   deterministically before the model, with a safety net that
-  replaces any Zawya hallucination.
+  replaces any Zawya hallucination. Dec 21 (Shahid-ordered):
+  professional-answers upgrade — the sheet + deterministic answers
+  now also cover contact (support@halalmts.com), account creation /
+  sign-in, forgot password (honest: no reset feature exists yet —
+  email support), technical help, stat cards, reading a row
+  (RVOL/float), and update/market-hours basics; per-stock "Is X
+  halal?" gets the label explanation (answered, not refused); and
+  genuine declines use professional wording (apology + limit + what
+  it can do) — "I can't help with that" is now only an internal
+  model marker, rewritten before visitors see it, while the D1
+  answered/refused status stays explicit and accurate.
 - Every exchange is logged to D1 table `assistant_questions`
   (migration `0015_assistant_questions`) with status `answered` or
   `refused`. To review unanswered questions, pull:
