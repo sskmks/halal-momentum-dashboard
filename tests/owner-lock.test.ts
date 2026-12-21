@@ -13,10 +13,16 @@
 //     the closed message on the dashboard data route (via the real
 //     Worker fetch handler), on /api/askMts, and the sign-in
 //     preview returns zero rows while locked.
+// Allowlist expansion (Dec 21, 2026 — Shahid's order): the one
+// LOCK_ALLOWED_EMAILS account (harrismehmood1@outlook.com) is
+// treated exactly like the owner for access while the lock is on —
+// login succeeds, /api/auth/me reports siteClosed:false +
+// entitled:true for his session, and he passes the data-route
+// gate — while every other registered user stays locked out.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error bundled by tests/run.mjs
-import { handleBilling, hashPassword, OWNER_ONLY_LOCK, sha256Hex, SITE_CLOSED_MESSAGE } from "../build-test/billing.mjs";
+import { handleBilling, hashPassword, LOCK_ALLOWED_EMAILS, lockAllowed, OWNER_ONLY_LOCK, sha256Hex, SITE_CLOSED_MESSAGE } from "../build-test/billing.mjs";
 // @ts-expect-error bundled by tests/run.mjs
 import worker from "../build-test/worker.mjs";
 
@@ -295,4 +301,122 @@ test("sign-in preview: zero rows while locked (no data leaks)", async () => {
   assert.equal(res.status, 200);
   const data = (await res.json()) as { rows: unknown[] };
   assert.deepEqual(data.rows, []);
+});
+
+// ---------- lock allowlist (Dec 21, 2026 — Shahid's order) ----------
+
+const HARRIS = "harrismehmood1@outlook.com";
+const OTHER_USER = "erayzocktfortnite@gmail.com";
+
+test("the lock allowlist is exactly harrismehmood1@outlook.com (case-insensitive)", () => {
+  assert.deepEqual([...LOCK_ALLOWED_EMAILS], ["harrismehmood1@outlook.com"]);
+  assert.equal(lockAllowed(billingEnv, HARRIS), true);
+  assert.equal(lockAllowed(billingEnv, "HarrisMehmood1@Outlook.com"), true);
+  assert.equal(lockAllowed(billingEnv, OWNER), true);
+  assert.equal(lockAllowed(billingEnv, OTHER_USER), false);
+  assert.equal(lockAllowed(billingEnv, null), false);
+});
+
+async function seedBillingUser(id: string, email: string): Promise<void> {
+  billingDb.users.set(id, {
+    id, email, password_hash: await hashPassword("password123"),
+    stripe_customer_id: null, stripe_subscription_id: null, subscription_status: null,
+    current_period_end: null, is_owner: 0, created_at: 1,
+  });
+}
+
+test("allowlisted user login succeeds under the lock (+ session cookie)", async () => {
+  await seedBillingUser("u-harris", HARRIS);
+  const res = await billing(postJson("/api/auth/login", { email: HARRIS, password: "password123" }));
+  assert.equal(res.status, 200);
+  const data = (await res.json()) as { user?: { email: string; isOwner: boolean }; entitled?: boolean };
+  assert.equal(data.user?.email, HARRIS);
+  assert.equal(data.user?.isOwner, false);
+  assert.equal(data.entitled, true);
+  assert.ok(res.headers.get("Set-Cookie")?.includes("mts_session="));
+});
+
+test("allowlisted user login is case-insensitive on the email", async () => {
+  const res = await billing(postJson("/api/auth/login", { email: "HarrisMehmood1@Outlook.com", password: "password123" }));
+  assert.equal(res.status, 200);
+  assert.ok(res.headers.get("Set-Cookie")?.includes("mts_session="));
+});
+
+test("allowlisted user register attempt passes the lock gate (409 exists, not 403)", async () => {
+  const res = await billing(postJson("/api/auth/register", { email: HARRIS, password: "password123" }));
+  assert.equal(res.status, 409);
+  const data = (await res.json()) as { error?: string };
+  assert.equal(data.error, "Account already exists. Log in.");
+});
+
+test("/api/auth/me: allowlisted user is NOT closed + entitled while locked", async () => {
+  await billingDb.seedSession("u-harris", "harris-token-1");
+  const res = await billing(req("/api/auth/me", { headers: { Cookie: "mts_session=harris-token-1" } }));
+  assert.equal(res.status, 200);
+  const data = (await res.json()) as {
+    siteClosed?: boolean;
+    entitled: boolean;
+    user: { email: string; entitled: boolean; isOwner: boolean } | null;
+  };
+  assert.equal(data.siteClosed, false);
+  assert.equal(data.entitled, true);
+  assert.equal(data.user?.email, HARRIS);
+  assert.equal(data.user?.entitled, true);
+  assert.equal(data.user?.isOwner, false);
+});
+
+test("a DIFFERENT registered user still gets 403 + closed under the lock", async () => {
+  await seedBillingUser("u-other", OTHER_USER);
+  const sessionsBefore = billingDb.sessions.size;
+  const login = await billing(postJson("/api/auth/login", { email: OTHER_USER, password: "password123" }));
+  assert.equal(login.status, 403);
+  const loginData = (await login.json()) as { error?: string };
+  assert.equal(loginData.error, SITE_CLOSED_MESSAGE);
+  assert.equal(billingDb.sessions.size, sessionsBefore);
+  assert.equal(login.headers.get("Set-Cookie"), null);
+
+  await billingDb.seedSession("u-other", "other-token-1");
+  const me = await billing(req("/api/auth/me", { headers: { Cookie: "mts_session=other-token-1" } }));
+  assert.equal(me.status, 200);
+  const meData = (await me.json()) as { siteClosed?: boolean; entitled: boolean };
+  assert.equal(meData.siteClosed, true);
+  assert.equal(meData.entitled, false);
+});
+
+test("dashboard data route: allowlisted user passes the lock gate", async () => {
+  workerDb.users.set("u-harris-w", {
+    id: "u-harris-w", email: HARRIS, password_hash: "x",
+    stripe_customer_id: null, stripe_subscription_id: null, subscription_status: null,
+    current_period_end: null, is_owner: 0, created_at: 1,
+  });
+  await workerDb.seedSession("u-harris-w", "worker-harris-token");
+  const res = await worker.fetch(
+    postJson("/api/getDashboard", {}, { Cookie: "mts_session=worker-harris-token" }),
+    workerEnv,
+    workerCtx,
+  );
+  // Past the lock gate (and the free-with-account gate): anything
+  // but the 403 closed response. The fake D1 cannot serve a real
+  // dashboard, so the action itself may 200-empty or 500 — the
+  // gate decision is what is proven here.
+  assert.notEqual(res.status, 403);
+  const data = (await res.json()) as { error?: string };
+  assert.notEqual(data.error, SITE_CLOSED_MESSAGE);
+});
+
+test("dashboard data route: a DIFFERENT registered user still gets 403 + closed", async () => {
+  workerDb.users.set("u-other-w", {
+    id: "u-other-w", email: OTHER_USER, password_hash: "x",
+    stripe_customer_id: null, stripe_subscription_id: null, subscription_status: null,
+    current_period_end: null, is_owner: 0, created_at: 1,
+  });
+  await workerDb.seedSession("u-other-w", "worker-other-token");
+  const res = await worker.fetch(
+    postJson("/api/getDashboard", {}, { Cookie: "mts_session=worker-other-token" }),
+    workerEnv,
+    workerCtx,
+  );
+  assert.equal(res.status, 403);
+  const data = (await res.json()) as { error?: string };
+  assert.equal(data.error, SITE_CLOSED_MESSAGE);
 });
