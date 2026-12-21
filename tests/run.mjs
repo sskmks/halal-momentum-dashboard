@@ -21,6 +21,10 @@ execSync(
   { cwd: root, stdio: "inherit" },
 );
 execSync(
+  "npx esbuild client/src/momentum.ts --bundle --platform=node --format=esm --outfile=build-test/momentum.mjs --log-level=warning",
+  { cwd: root, stdio: "inherit" },
+);
+execSync(
   "npx esbuild worker/src/index.ts --bundle --platform=node --format=esm --outfile=build-test/worker.mjs --log-level=warning",
   { cwd: root, stdio: "inherit" },
 );
@@ -36,4 +40,4 @@ execSync(
   "npx esbuild client/src/social.ts --bundle --platform=node --format=esm --outfile=build-test/social.mjs --log-level=warning",
   { cwd: root, stdio: "inherit" },
 );
-execSync("node --test tests/screening.test.ts tests/indicators.test.ts tests/scan-store.test.ts tests/scan-diag.test.ts tests/scan-chunk.test.ts tests/mts-display.test.ts tests/asset-content-type.test.ts tests/billing.test.ts tests/groups.test.ts tests/assistant.test.ts tests/social.test.ts tests/preview.test.ts", { cwd: root, stdio: "inherit" });
+execSync("node --test tests/screening.test.ts tests/indicators.test.ts tests/scan-store.test.ts tests/scan-diag.test.ts tests/scan-chunk.test.ts tests/mts-display.test.ts tests/asset-content-type.test.ts tests/billing.test.ts tests/groups.test.ts tests/momentum.test.ts tests/assistant.test.ts tests/social.test.ts tests/preview.test.ts", { cwd: root, stdio: "inherit" });
