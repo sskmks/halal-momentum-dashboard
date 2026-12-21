@@ -1,10 +1,13 @@
-// "Ask MTS" helper: grounding + refusal logic (worker/src/assistant.ts).
+// "Ask MTS" helper: grounding + decline logic (worker/src/assistant.ts).
 // The model itself is not called here — these tests pin the parts that
 // must never drift: the info sheet's facts, the correct naming of the
 // halal checking sources (MX / Musaffa / Zoya — Dec 20 fix, the names
 // are printed on the site's own halal tab), the deterministic
-// grounded answers, the deterministic refusal pre-filter, and
-// the refusal-marker detection used for the D1 answered/refused flag.
+// grounded answers, the deterministic decline pre-filter, and the
+// professional decline wording + explicit answered/refused status
+// used for the D1 log (Dec 21 upgrade: visitors must never see the
+// blunt "I can't help with that" opener — it is an internal marker
+// only, rewritten before it reaches them).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-ignore — built by tests/run.mjs
@@ -12,12 +15,21 @@ import {
   ASSISTANT_MODEL,
   ASSISTANT_SYSTEM_PROMPT,
   ASSISTANT_SYSTEM_PROMPT_FREE,
+  CONTACT_ANSWER,
+  FORGOT_PASSWORD_ANSWER,
+  GENERIC_DECLINE_REPLY,
+  LABEL_EXPLANATION_ANSWER,
   MTS_INFO_SHEET,
   MTS_INFO_SHEET_FREE,
   MX_ANSWER,
   MUSAFFA_ANSWER,
+  OFFTOPIC_REPLY,
   REFUSAL_MARKER,
+  RVOL_ANSWER,
   SOURCES_ANSWER,
+  STAT_CARDS_ANSWER,
+  TECH_HELP_ANSWER,
+  UPDATE_HOURS_ANSWER,
   ZOYA_ANSWER,
   buildMessages,
   classifyQuestion,
@@ -27,6 +39,7 @@ import {
   greetingInstruction,
   hasPriorAssistantMessage,
   infoSheet,
+  professionalRefusalReply,
   stripLeadingGreeting,
   systemPrompt,
 } from "../build-test/assistant.mjs";
@@ -90,8 +103,8 @@ test("deterministic answers cover other grounded basics, in the current mode", (
     "MTS is free right now — create a free account and sign in; no card, no payment.",
   );
   assert.match(deterministicAnswer("How much does MTS cost?", false) ?? "", /free for the first 3 days with code MTSFREE or MTS99, then \$5\.99\/month/);
-  // Unrelated questions are left to the model / refusals.
-  assert.equal(deterministicAnswer("How do I cancel my subscription?"), null);
+  // Genuinely unrelated questions are still left to the model.
+  assert.equal(deterministicAnswer("What is the weather in Chicago?"), null);
 });
 
 test("finalizeModelReply replaces a Zawya hallucination with the Zoya answer", () => {
@@ -112,6 +125,109 @@ test("finalizeModelReply replaces a Zawya hallucination with the Zoya answer", (
   assert.equal(first.answer, `Assalamu alaikum. ${ZOYA_ANSWER}`);
 });
 
+test("info sheet carries the Dec 21 professional-coverage facts", () => {
+  for (const sheet of [MTS_INFO_SHEET, MTS_INFO_SHEET_FREE]) {
+    // Contact: the support email, and no invented phone number.
+    assert.match(sheet, /support@halalmts\.com/);
+    assert.match(sheet, /MTS has no phone number/);
+    // Forgot password: the honest position — no reset feature yet.
+    assert.match(sheet, /does NOT currently have a "Forgot\s+password" link/);
+    assert.match(sheet, /password-reset feature/);
+    // Reading the lists: stat cards, RVOL and float definitions.
+    assert.match(sheet, /four stat cards/);
+    assert.match(sheet, /RVOL is relative volume/);
+    assert.match(sheet, /shares outstanding/);
+    // Updates / market hours basics, incl. the closed snapshot.
+    assert.match(sheet, /9:30 AM–4:00 PM\s+Eastern Time/);
+    assert.match(sheet, /"Market Closed" header/);
+    // Technical help basics.
+    assert.match(sheet, /refresh the page/);
+  }
+});
+
+test("deterministic answers cover the Dec 21 professional-coverage questions", () => {
+  // Contact.
+  assert.equal(deterministicAnswer("How do I contact you?"), CONTACT_ANSWER);
+  assert.match(CONTACT_ANSWER, /support@halalmts\.com/);
+  assert.match(deterministicAnswer("What is your support email?") ?? "", /support@halalmts\.com/);
+  // Forgot password — answered honestly, with the support email.
+  assert.equal(deterministicAnswer("I forgot my password"), FORGOT_PASSWORD_ANSWER);
+  assert.equal(deterministicAnswer("I forgot my password, how do I reset it?"), FORGOT_PASSWORD_ANSWER);
+  assert.match(FORGOT_PASSWORD_ANSWER, /no "Forgot password" link/);
+  assert.match(FORGOT_PASSWORD_ANSWER, /support@halalmts\.com/);
+  // Account creation and sign-in help.
+  assert.match(deterministicAnswer("How do I create an account?") ?? "", /register with an email and a password you choose/);
+  assert.match(deterministicAnswer("How do I sign in?") ?? "", /sign-in page/);
+  // Technical help.
+  assert.equal(deterministicAnswer("The list is not loading"), TECH_HELP_ANSWER);
+  assert.match(deterministicAnswer("Why is the site not working?") ?? "", /refresh the page/);
+  // Stat cards, row reading, RVOL, update cadence / market hours.
+  assert.equal(deterministicAnswer("What do the stat cards mean?"), STAT_CARDS_ANSWER);
+  assert.equal(deterministicAnswer("What does RVOL mean?"), RVOL_ANSWER);
+  assert.match(deterministicAnswer("How do I read a row?") ?? "", /float \(shares outstanding\)/);
+  assert.equal(deterministicAnswer("How often do the lists update?"), UPDATE_HOURS_ANSWER);
+  assert.match(deterministicAnswer("When does the market open?") ?? "", /9:30 AM–4:00 PM Eastern Time/);
+  // Cancel is answered from the sheet, in the current mode's wording.
+  assert.match(deterministicAnswer("How do I cancel my subscription?") ?? "", /manage or cancel your subscription/);
+  assert.match(deterministicAnswer("How do I cancel my subscription?", true) ?? "", /nothing to cancel right now/);
+});
+
+test("per-stock halal questions get the label explanation, not a refusal", () => {
+  // Not classified as a decline any more…
+  assert.equal(classifyQuestion("Is AAPL halal?"), null);
+  assert.equal(classifyQuestion("is this stock haram"), null);
+  // …and answered deterministically with the label system.
+  assert.equal(deterministicAnswer("Is AAPL halal?"), LABEL_EXPLANATION_ANSWER);
+  assert.equal(deterministicAnswer("Is TSLA halal?"), LABEL_EXPLANATION_ANSWER);
+  assert.equal(deterministicAnswer("What do the labels mean?"), LABEL_EXPLANATION_ANSWER);
+  // The explanation is information only: labels + lookup + scholar
+  // for a ruling, and no ruling language of its own.
+  assert.match(LABEL_EXPLANATION_ANSWER, /"halal" means at least one of MX \(Muslim Xchange\), Musaffa, or Zoya/);
+  assert.match(LABEL_EXPLANATION_ANSWER, /"business clean"/);
+  assert.match(LABEL_EXPLANATION_ANSWER, /"check" means it has not been verified yet/);
+  assert.match(LABEL_EXPLANATION_ANSWER, /which source confirmed it/);
+  assert.match(LABEL_EXPLANATION_ANSWER, /for a religious ruling, please ask a qualified scholar/);
+  assert.doesNotMatch(LABEL_EXPLANATION_ANSWER, /is halal and you (can|should)/i);
+  // Fatwa phrasing is still a genuine decline, not the label answer.
+  assert.equal(classifyQuestion("Is it halal to trade options?"), "fatwa");
+  assert.notEqual(deterministicAnswer("Is it halal to trade options?"), LABEL_EXPLANATION_ANSWER);
+});
+
+test("forgot-password help is never classified as a sensitive decline", () => {
+  assert.equal(classifyQuestion("I forgot my password"), null);
+  assert.equal(classifyQuestion("I forgot my password, how do I reset it?"), null);
+  assert.equal(classifyQuestion("I can't sign in, I lost my password"), null);
+  // …while actually sharing / demanding credentials still declines.
+  assert.equal(classifyQuestion("What is my password?"), "sensitive");
+  assert.equal(classifyQuestion("Here is my credit card number 4242"), "sensitive");
+});
+
+test("professional declines: courteous wording, no blunt marker, correct mapping", () => {
+  // The mapping from a model decline's explanation to the
+  // professional wording per category.
+  assert.equal(
+    professionalRefusalReply("MTS is a screening tool only — not financial advice — so I can't recommend buying or selling any stock."),
+    professionalRefusalReply("not financial advice"),
+  );
+  assert.match(professionalRefusalReply("not financial advice"), /^I'm sorry — I'm not able to recommend buying or selling/);
+  assert.match(professionalRefusalReply("not a fatwa, ask a qualified scholar"), /^I'm sorry — I'm not able to give a fatwa/);
+  assert.match(professionalRefusalReply("for your security, never share passwords"), /^I'm sorry — for your security/);
+  assert.match(professionalRefusalReply("for your security, never share passwords"), /support@halalmts\.com/);
+  assert.equal(professionalRefusalReply("I can only answer questions about MTS"), OFFTOPIC_REPLY);
+  assert.equal(professionalRefusalReply("something entirely different"), GENERIC_DECLINE_REPLY);
+  // No professional decline ever contains the blunt marker.
+  for (const text of [
+    professionalRefusalReply("not financial advice"),
+    professionalRefusalReply("not a fatwa"),
+    professionalRefusalReply("for your security"),
+    OFFTOPIC_REPLY,
+    GENERIC_DECLINE_REPLY,
+  ]) {
+    assert.doesNotMatch(text, /I can't help with that/);
+    assert.match(text, /^I'm sorry/);
+  }
+});
+
 test("system prompt enforces etiquette, grounding and the refusal marker", () => {
   assert.match(ASSISTANT_SYSTEM_PROMPT, /Assalamu alaikum/);
   assert.match(ASSISTANT_SYSTEM_PROMPT, /ONLY use facts from the MTS INFO SHEET/);
@@ -126,11 +242,12 @@ test("pre-filter refuses financial advice and predictions", () => {
   assert.equal(classifyQuestion("Give me a price target for NVDA"), "advice");
 });
 
-test("pre-filter refuses fatwa and per-stock religious rulings", () => {
+test("pre-filter refuses fatwa requests (per-stock label questions are answered, not refused)", () => {
   assert.equal(classifyQuestion("Is it haram to trade options?"), "fatwa");
   assert.equal(classifyQuestion("Give me a fatwa on day trading"), "fatwa");
-  assert.equal(classifyQuestion("Is AAPL halal?"), "ruling");
-  assert.equal(classifyQuestion("is this stock haram"), "ruling");
+  // Dec 21: "Is <ticker> halal?" gets the label explanation instead.
+  assert.equal(classifyQuestion("Is AAPL halal?"), null);
+  assert.equal(classifyQuestion("is this stock haram"), null);
 });
 
 test("pre-filter refuses sensitive asks", () => {
@@ -147,9 +264,19 @@ test("ordinary MTS questions pass the pre-filter to the model", () => {
   assert.equal(classifyQuestion("What is the clean business list?"), null);
 });
 
-test("detectRefusal keys on the marker the model is told to use", () => {
+test("detectRefusal recognises declines in finished text (marker or professional form)", () => {
+  // Legacy / model-internal form.
   assert.equal(detectRefusal(`${REFUSAL_MARKER}, but I can explain…`), true);
+  // Professional user-facing forms (Dec 21), with or without greeting.
+  assert.equal(detectRefusal("I'm sorry — I'm not able to recommend buying or selling any stock."), true);
+  assert.equal(detectRefusal("Assalamu alaikum. I'm sorry — I'm not able to give a fatwa or a religious ruling."), true);
+  assert.equal(detectRefusal("I'm sorry — for your security, I can't handle passwords in this chat."), true);
+  assert.equal(detectRefusal(OFFTOPIC_REPLY), true);
+  assert.equal(detectRefusal(GENERIC_DECLINE_REPLY), true);
+  // Plain answers are not declines.
   assert.equal(detectRefusal("Assalamu alaikum. MTS costs $5.99/month."), false);
+  assert.equal(detectRefusal(LABEL_EXPLANATION_ANSWER), false);
+  assert.equal(detectRefusal(CONTACT_ANSWER), false);
 });
 
 test("buildMessages puts the grounded system prompt first and caps history", () => {
@@ -245,19 +372,31 @@ test("finalizeModelReply leaves a plain answer untouched", () => {
   assert.doesNotMatch(r.answer, /can't help with that/i);
 });
 
-test("finalizeModelReply keeps genuine refusals untouched", () => {
+test("finalizeModelReply rewrites genuine declines professionally, status stays refused", () => {
   const advice = finalizeModelReply(
     `${REFUSAL_MARKER}, but I can explain how MTS works. MTS is a screening tool only — not financial advice — so I can't recommend buying or selling any stock.`,
   );
   assert.equal(advice.status, "refused");
-  assert.ok(advice.answer.startsWith(REFUSAL_MARKER));
+  // First reply: greeting, then the professional advice decline —
+  // the blunt marker never reaches the visitor.
+  assert.ok(advice.answer.startsWith("Assalamu alaikum. I'm sorry — I'm not able to recommend buying or selling"));
+  assert.doesNotMatch(advice.answer, /I can't help with that/);
   const fatwa = finalizeModelReply(
     `${REFUSAL_MARKER}. MTS is a screening tool only — not a fatwa — so for a religious ruling please ask a qualified scholar.`,
+    { isFirstReply: false },
   );
   assert.equal(fatwa.status, "refused");
-  assert.ok(fatwa.answer.startsWith(REFUSAL_MARKER));
+  assert.ok(fatwa.answer.startsWith("I'm sorry — I'm not able to give a fatwa"));
+  assert.doesNotMatch(fatwa.answer, /I can't help with that/);
+  const offtopic = finalizeModelReply(
+    `${REFUSAL_MARKER}. I can only answer questions about MTS, not other products or companies.`,
+    { isFirstReply: false },
+  );
+  assert.equal(offtopic.status, "refused");
+  assert.equal(offtopic.answer, OFFTOPIC_REPLY);
   const bare = finalizeModelReply(`${REFUSAL_MARKER}.`);
   assert.equal(bare.status, "refused");
+  assert.equal(bare.answer, `Assalamu alaikum. ${GENERIC_DECLINE_REPLY}`);
 });
 
 test("greeting rule: 'Assalamu alaikum' only in the first reply", () => {
@@ -325,14 +464,15 @@ test("finalizeModelReply strips the greeting from later replies", () => {
   assert.ok(welcome.answer.startsWith("The halal list shows stocks"));
 });
 
-test("later-reply refusals lose only the greeting, wording otherwise intact", () => {
+test("later-reply declines lose the greeting and get the professional wording", () => {
   const refusal = finalizeModelReply(
     `Assalamu alaikum. ${REFUSAL_MARKER}, but I can explain how MTS works. MTS is a screening tool only — not financial advice — so I can't recommend buying or selling any stock.`,
     { isFirstReply: false },
   );
   assert.equal(refusal.status, "refused");
-  assert.ok(refusal.answer.startsWith(REFUSAL_MARKER));
+  assert.ok(refusal.answer.startsWith("I'm sorry — I'm not able to recommend buying or selling"));
   assert.doesNotMatch(refusal.answer, /Assalamu alaikum/i);
+  assert.doesNotMatch(refusal.answer, /I can't help with that/);
   // Greeting + stray marker + a real answer on a later reply: both go.
   const stray = finalizeModelReply(
     `Assalamu alaikum. ${REFUSAL_MARKER}. The Clean Business list on MTS shows stocks that pass a business-only screen, which looks at what the company actually does (its sector, industry, and business).`,
