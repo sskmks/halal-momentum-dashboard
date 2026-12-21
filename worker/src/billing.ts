@@ -46,9 +46,10 @@ export const DEFAULT_FREE_TRIAL_CODE = "MTSFREE";
 /**
  * OWNER-ONLY LOCK (Dec 21, 2026 — Shahid's order): while true, the
  * site is closed to everyone except the owner account (OWNER_EMAIL)
- * while he fixes some problems. Non-owners cannot log in or register
- * (403 + the closed message, before any user row or session is
- * created), a signed-in non-owner is reported not-entitled with
+ * and the LOCK_ALLOWED_EMAILS accounts below, while he fixes some
+ * problems. Everyone else cannot log in or register (403 + the
+ * closed message, before any user row or session is created), a
+ * signed-in non-allowed user is reported not-entitled with
  * siteClosed:true on /api/auth/me, and every data route (dashboard
  * actions, Ask MTS, sign-in preview, billing) 403s for them.
  * NOTHING is deleted — accounts, sessions and data are untouched.
@@ -59,14 +60,37 @@ export const OWNER_ONLY_LOCK = true;
 export const SITE_CLOSED_MESSAGE =
   "MTS is temporarily closed while we fix a few things. Please check back soon.";
 
+/**
+ * Extra accounts allowed through the owner-only lock (Dec 21, 2026 —
+ * Shahid's order): while OWNER_ONLY_LOCK is on, these emails are
+ * treated exactly like the owner for ACCESS — they can sign in, use
+ * every data route and Ask MTS, and /api/auth/me does not report
+ * the site closed to them. The owner (OWNER_EMAIL) is always
+ * allowed on top of this list. Matching is case-insensitive.
+ * To remove someone later, delete their line here.
+ */
+export const LOCK_ALLOWED_EMAILS: readonly string[] = [
+  "harrismehmood1@outlook.com",
+];
+
 /** True when this email is the owner account (OWNER_EMAIL). */
 export function isOwnerEmail(env: BillingEnv, email: string | null | undefined): boolean {
   if (!email || !env.OWNER_EMAIL) return false;
   return normalizeEmail(env.OWNER_EMAIL) === normalizeEmail(email);
 }
-/** True when the owner-only lock blocks this email (lock on + not the owner). */
+/** True when this email is on the lock allowlist (NOT counting the owner). */
+export function isLockAllowedEmail(email: string | null | undefined): boolean {
+  if (!email) return false;
+  const n = normalizeEmail(email);
+  return LOCK_ALLOWED_EMAILS.some((e) => normalizeEmail(e) === n);
+}
+/** True when this email may use the site while the lock is on: the owner or an allowlisted account. */
+export function lockAllowed(env: BillingEnv, email: string | null | undefined): boolean {
+  return isOwnerEmail(env, email) || isLockAllowedEmail(email);
+}
+/** True when the owner-only lock blocks this email (lock on + neither owner nor allowlisted). */
 export function lockedOut(env: BillingEnv, email: string | null | undefined): boolean {
-  return OWNER_ONLY_LOCK && !isOwnerEmail(env, email);
+  return OWNER_ONLY_LOCK && !lockAllowed(env, email);
 }
 
 export function paywallEnabled(env: BillingEnv): boolean {
@@ -130,16 +154,31 @@ export function entitledNow(env: BillingEnv, user: UserRow | null, nowSec = Math
 
 /**
  * Entitlement as REPORTED on /api/auth/me: while the owner-only
- * lock is on, only the owner reports entitled — a signed-in
- * non-owner reports entitled:false (and siteClosed:true) so the
- * client shows the closed screen. entitledNow above deliberately
- * keeps its per-mode contract; the lock override lives here and in
- * the route gates (index.ts + handleBilling), which 403 non-owners
- * before entitledNow is ever consulted for them.
+ * lock is on, only the owner and allowlisted accounts report
+ * entitled — a signed-in non-allowed user reports entitled:false
+ * (and siteClosed:true) so the client shows the closed screen.
+ * entitledNow above deliberately keeps its per-mode contract; the
+ * lock override lives here and in the route gates (index.ts +
+ * handleBilling), which 403 non-allowed users before entitledNow
+ * is ever consulted for them.
  */
 export function reportedEntitled(env: BillingEnv, user: UserRow | null): boolean {
   if (!OWNER_ONLY_LOCK) return entitledNow(env, user);
-  return user !== null && (user.is_owner === 1 || isOwnerEmail(env, user.email));
+  return user !== null && (user.is_owner === 1 || lockAllowed(env, user.email));
+}
+
+/**
+ * siteClosed as reported on /api/auth/me FOR THIS VIEWER. While the
+ * lock is on, an allowlisted account is told the site is open — for
+ * them it is — so the client never shows them the black page.
+ * Everyone else keeps the global value: signed-out visitors and
+ * non-allowlisted users see the site as closed, and the owner is
+ * unchanged (his client already exempts him via isOwner).
+ */
+export function siteClosedFor(user: UserRow | null): boolean {
+  if (!OWNER_ONLY_LOCK) return false;
+  if (user && isLockAllowedEmail(user.email)) return false;
+  return true;
 }
 
 export function normalizeEmail(email: string): string {
@@ -460,7 +499,7 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
         paywallEnabled: false,
         freeWithAccount: freeWithAccount(env),
         stripeConfigured: stripeConfigured(env),
-        siteClosed: OWNER_ONLY_LOCK,
+        siteClosed: siteClosedFor(null),
         user: null,
         entitled: reportedEntitled(env, null),
       });
@@ -470,7 +509,7 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
       paywallEnabled: gateActive(env),
       freeWithAccount: freeWithAccount(env),
       stripeConfigured: stripeConfigured(env),
-      siteClosed: OWNER_ONLY_LOCK,
+      siteClosed: siteClosedFor(user),
       user: publicUser(user, reportedEntitled(env, user)),
       entitled: reportedEntitled(env, user),
     });
@@ -490,7 +529,8 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
     if (!validEmail(email)) return json({ error: "Enter a valid email." }, 400);
     if (password.length < 8) return json({ error: "Password must be at least 8 characters." }, 400);
     // Owner-only lock: reject BEFORE any user row is created or any
-    // session is issued. The owner's own login/register is unchanged.
+    // session is issued. The owner's and allowlisted accounts'
+    // login/register are unchanged.
     if (lockedOut(env, email)) return json({ error: SITE_CLOSED_MESSAGE }, 403);
     await tables(env.DB);
     let user = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(email).first<UserRow>();
@@ -537,7 +577,7 @@ export async function handleBilling(request: Request, env: BillingEnv, url: URL)
   // Everything below needs a logged-in user.
   const user = await currentUser(env, request);
   if (!user) return json({ error: "Log in first." }, 401);
-  // Owner-only lock: billing actions are owner-only while it is on.
+  // Owner-only lock: billing actions are owner/allowlist-only while it is on.
   if (lockedOut(env, user.email)) return json({ error: SITE_CLOSED_MESSAGE }, 403);
 
   if (path === "/api/billing/checkout") {
