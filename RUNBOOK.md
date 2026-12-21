@@ -101,6 +101,20 @@ gone. Check the deployed version's bindings instead.
   it can do) — "I can't help with that" is now only an internal
   model marker, rewritten before visitors see it, while the D1
   answered/refused status stays explicit and accurate.
+  Dec 21 (Shahid-confirmed, second upgrade): Ask MTS now answers
+  ANY question — general/off-topic questions go to the model as a
+  general assistant instead of being refused — and answers stock
+  questions from the site's OWN live scan: server.ts
+  `getAssistantLiveData()` reuses the shared cached snapshot load +
+  `buildDashboardFromSnapshot()` (no second pipeline, no external
+  calls), and assistant.ts answers top-halal / top-clean / movers /
+  per-ticker questions deterministically from it (real label,
+  confirming source, price/gain/RVOL/float), injecting a compact
+  live-data block into the model prompt for other live-looking
+  questions. The only declines left: financial advice/predictions,
+  fatwa/religious rulings, credentials/private data, and illegal or
+  harmful requests. The model may never invent stock numbers — a
+  stock not in the scan is answered "not in the current scan".
 - Every exchange is logged to D1 table `assistant_questions`
   (migration `0015_assistant_questions`) with status `answered` or
   `refused`. To review unanswered questions, pull:
