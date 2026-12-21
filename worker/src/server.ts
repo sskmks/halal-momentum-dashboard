@@ -1714,7 +1714,7 @@ async function ensureCachesLoaded(db: Db): Promise<void> {
       const rows = await db.select().from(schema.tickerBusinessCache);
       for (const r of rows) {
         mergeBiz(r.ticker, { sector: r.sector, industry: r.industry, country: r.country, sic: r.sic, source: r.source });
-        persistedHash.set(`biz:${r.ticker}`, `${r.sector}|${r.industry}|${r.country ?? ""}|${r.sic ?? ""}`);
+        persistedHash.set(`biz:${r.ticker}`, businessCacheHash(r));
       }
     } catch {
       // Table not migrated yet — memory layers only.
@@ -1730,7 +1730,15 @@ async function ensureCachesLoaded(db: Db): Promise<void> {
           at: r.updatedAt.getTime(),
         });
         if (r.tickerId) tickerIdByTicker.set(r.ticker, r.tickerId);
-        persistedHash.set(`qm:${r.ticker}`, `${r.tickerId}|${r.avgVol10d}|${r.avgVol3m}|${r.sharesOut}`);
+        persistedHash.set(
+          `qm:${r.ticker}`,
+          quoteMetricsHash({
+            tickerId: r.tickerId,
+            avgVol10D: r.avgVol10d,
+            avgVol3M: r.avgVol3m,
+            sharesOut: r.sharesOut,
+          }),
+        );
       }
     } catch {
       // ignore
@@ -1738,21 +1746,26 @@ async function ensureCachesLoaded(db: Db): Promise<void> {
     try {
       const rows = await db.select().from(schema.tickerSourceCache);
       for (const r of rows) {
-        mergeSourceLayer(r.ticker, {
+        const fields: StoredSourceFields = {
           mxStatus: toSourceStatus(r.mxStatus),
           mxAt: r.mxAt,
           musaffaStatus: toSourceStatus(r.musaffaStatus),
           musaffaAt: r.musaffaAt,
           zoyaStatus: toSourceStatus(r.zoyaStatus),
           zoyaAt: r.zoyaAt,
-        });
+        };
+        mergeSourceLayer(r.ticker, fields);
+        persistedHash.set(`src:${r.ticker}`, sourceCacheHash(fields));
       }
     } catch {
       // ignore
     }
     try {
       const rows = await db.select().from(schema.tickerNewsCache);
-      for (const r of rows) rememberNews(r.ticker, { title: r.title, url: r.url, at: r.at });
+      for (const r of rows) {
+        rememberNews(r.ticker, { title: r.title, url: r.url, at: r.at });
+        persistedHash.set(`news:${r.ticker}`, newsCacheHash(r));
+      }
     } catch {
       // ignore
     }
@@ -1760,10 +1773,65 @@ async function ensureCachesLoaded(db: Db): Promise<void> {
   return cachesLoadedPromise;
 }
 
+/** The persisted-content hash of one cache entry — the SINGLE
+ * formula per cache kind, used both when seeding `persistedHash`
+ * from D1 in ensureCachesLoaded and when gating writes in the
+ * persist* functions, so a row already stored in D1 hashes
+ * identically however it got there. (Before Dec 21 the source and
+ * news loaders never seeded their hashes at all, so every cold
+ * isolate rewrote those whole caches on its first scan even when
+ * nothing had changed.) */
+export function businessCacheHash(e: {
+  sector: string;
+  industry: string;
+  country: string | null;
+  sic: string | null;
+}): string {
+  return `${e.sector}|${e.industry}|${e.country ?? ""}|${e.sic ?? ""}`;
+}
+
+export function quoteMetricsHash(m: {
+  tickerId: number | null;
+  avgVol10D: number | null;
+  avgVol3M: number | null;
+  sharesOut: number | null;
+}): string {
+  return `${m.tickerId}|${m.avgVol10D}|${m.avgVol3M}|${m.sharesOut}`;
+}
+
+export function sourceCacheHash(f: StoredSourceFields): string {
+  return `${f.mxStatus}|${f.mxAt?.getTime()}|${f.musaffaStatus}|${f.musaffaAt?.getTime()}|${f.zoyaStatus}|${f.zoyaAt?.getTime()}`;
+}
+
+export function newsCacheHash(n: { at: Date; title: string }): string {
+  return `${n.at.getTime()}|${n.title}`;
+}
+
+const persistChains = new Map<string, Promise<void>>();
+
 /** Upsert only rows whose persisted hash changed. Batch sizes
  * keep every D1 batch under ~100 bound variables (insert values
- * + conflict-set values per row). Best-effort, never throws. */
+ * + conflict-set values per row). Best-effort, never throws.
+ * Calls are serialized per cache kind within the isolate: two
+ * overlapping jobs (the scan tail and behind-tick enrichment)
+ * must not both pass the hash filter before either records its
+ * hashes — that race is how one scan could save the same stock
+ * twice. The chain never rejects (the worker body swallows its
+ * own errors), so a failed persist never blocks the next one. */
 async function persistChanged(
+  db: Db,
+  kind: string,
+  entries: { ticker: string; hash: string; stmt: () => BatchItem<"sqlite"> }[],
+  batchSize: number,
+): Promise<void> {
+  const run = (persistChains.get(kind) ?? Promise.resolve()).then(() =>
+    persistChangedNow(db, kind, entries, batchSize),
+  );
+  persistChains.set(kind, run);
+  return run;
+}
+
+async function persistChangedNow(
   db: Db,
   kind: string,
   entries: { ticker: string; hash: string; stmt: () => BatchItem<"sqlite"> }[],
@@ -1800,7 +1868,7 @@ async function persistBusiness(db: Db, tickers: string[]): Promise<void> {
     return [
       {
         ticker: t,
-        hash: `${e.sector}|${e.industry}|${e.country ?? ""}|${e.sic ?? ""}`,
+        hash: businessCacheHash(e),
         stmt: () =>
           db
             .insert(schema.tickerBusinessCache)
@@ -1827,7 +1895,7 @@ async function persistQuoteMetrics(db: Db, tickers: string[]): Promise<void> {
     return [
       {
         ticker: t,
-        hash: `${m.tickerId}|${m.avgVol10D}|${m.avgVol3M}|${m.sharesOut}`,
+        hash: quoteMetricsHash(m),
         stmt: () =>
           db
             .insert(schema.tickerQuoteMetrics)
@@ -1856,7 +1924,7 @@ async function persistSources(db: Db, tickers: string[]): Promise<void> {
     return [
       {
         ticker: t,
-        hash: `${f.mxStatus}|${f.mxAt?.getTime()}|${f.musaffaStatus}|${f.musaffaAt?.getTime()}|${f.zoyaStatus}|${f.zoyaAt?.getTime()}`,
+        hash: sourceCacheHash(f),
         stmt: () =>
           db
             .insert(schema.tickerSourceCache)
@@ -1876,7 +1944,7 @@ async function persistNews(db: Db, tickers: string[]): Promise<void> {
     return [
       {
         ticker: t,
-        hash: `${n.at.getTime()}|${n.title}`,
+        hash: newsCacheHash(n),
         stmt: () =>
           db
             .insert(schema.tickerNewsCache)
@@ -2184,6 +2252,50 @@ async function pruneStaleRows(db: Db, keepTickers: string[]): Promise<void> {
   await runBatches(db, deletes);
 }
 
+type StoredScanRow = typeof schema.scanRows.$inferSelect;
+
+/** Whether a freshly built scan row differs from the stored
+ * snapshot row in ANY field storeSnapshot writes. The core store
+ * compares every row against the stored snapshot (which the scan
+ * already loaded for its anti-blanking merges) and skips the
+ * upsert for rows that are identical — an unmoved illiquid name,
+ * or a whole scan where nothing moved, no longer costs one D1
+ * row write per row per scan (Dec 21 write-saving fix). Rows
+ * whose price DID move are still written in full: prices live in
+ * these same rows, and getDashboard (on open), the sign-in
+ * preview and Ask MTS live data all read them from D1, so
+ * skipping a moved price would silently serve stale prices
+ * behind a fresh asOf. The meta upsert always runs — it is the
+ * snapshot's freshness heartbeat and carries the counts. */
+export function scanRowChanged(prev: StoredScanRow, next: CleanRow): boolean {
+  const at = (d: Date | null) => (d ? d.getTime() : null);
+  return (
+    prev.name !== next.name ||
+    prev.price !== next.price ||
+    prev.change !== next.change ||
+    prev.pctChange !== next.pctChange ||
+    prev.volume !== next.volume ||
+    prev.marketCap !== next.marketCap ||
+    prev.nasdaqPath !== next.nasdaqPath ||
+    prev.sector !== next.sector ||
+    prev.industry !== next.industry ||
+    prev.businessStatus !== next.businessStatus ||
+    prev.businessReason !== next.businessReason ||
+    prev.avgVol !== next.avgVol ||
+    prev.rvol !== next.rvol ||
+    prev.sharesOut !== next.sharesOut ||
+    prev.newsTitle !== next.newsTitle ||
+    prev.newsUrl !== next.newsUrl ||
+    at(prev.newsAt) !== at(next.newsAt) ||
+    prev.mxStatus !== next.mxStatus ||
+    at(prev.mxAt) !== at(next.mxAt) ||
+    prev.musaffaStatus !== next.musaffaStatus ||
+    at(prev.musaffaAt) !== at(next.musaffaAt) ||
+    prev.zoyaStatus !== next.zoyaStatus ||
+    at(prev.zoyaAt) !== at(next.zoyaAt)
+  );
+}
+
 /** Store a whole snapshot. Upserts — one write per row — instead of the
  * old delete-all + insert-all (~400 writes per scan: 200 deletes +
  * 200 inserts + meta). The old pattern burned D1's free daily row
@@ -2194,11 +2306,15 @@ async function pruneStaleRows(db: Db, keepTickers: string[]): Promise<void> {
  * replace-all path so scans keep storing. Rows that left the
  * ranking are deleted (usually a handful). The writes run in small
  * batches (STORE_BATCH_SIZE) — one ~200-statement batch exceeds
- * D1's per-batch SQL-variable limit and fails the whole store. */
+ * D1's per-batch SQL-variable limit and fails the whole store.
+ * Rows identical to the stored snapshot are skipped entirely
+ * (see scanRowChanged); when prevByTicker is not supplied every
+ * row is written, exactly as before. */
 async function storeSnapshot(
   db: Db,
   rows: CleanRow[],
   meta: { totalInRange: number; gainersCount: number; source: string },
+  prevByTicker?: Map<string, StoredScanRow>,
 ): Promise<void> {
   const metaValues = {
     id: 1,
@@ -2212,12 +2328,16 @@ async function storeSnapshot(
     .values(metaValues)
     .onConflictDoUpdate({ target: schema.scanMeta.id, set: metaValues });
   try {
-    const upserts: BatchItem<"sqlite">[] = rows.map((c) => {
+    const upserts: BatchItem<"sqlite">[] = rows.flatMap((c) => {
+      const prev = prevByTicker?.get(c.ticker);
+      if (prev && !scanRowChanged(prev, c)) return [];
       const { ticker, ...rest } = scanRowValues(c);
-      return db
-        .insert(schema.scanRows)
-        .values({ ticker, ...rest })
-        .onConflictDoUpdate({ target: schema.scanRows.ticker, set: rest });
+      return [
+        db
+          .insert(schema.scanRows)
+          .values({ ticker, ...rest })
+          .onConflictDoUpdate({ target: schema.scanRows.ticker, set: rest }),
+      ];
     });
     const keepTickers = rows.map((c) => c.ticker);
     // Meta first, then the row upserts in small chunks, then the
@@ -2520,7 +2640,12 @@ export async function fetchAndStoreScan(ctx: Ctx): Promise<{ totalInRange: numbe
     };
   });
   try {
-    await storeSnapshot(db, coreRows, { totalInRange, gainersCount: ranked.length, source: usedRank });
+    await storeSnapshot(
+      db,
+      coreRows,
+      { totalInRange, gainersCount: ranked.length, source: usedRank },
+      prevByTicker,
+    );
   } catch (e) {
     // Diagnostic (Dec 7): the core store is the step that must land —
     // if the 200-row upsert batch fails, this is the record that says so.
