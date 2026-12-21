@@ -37,7 +37,7 @@
 // authority on the window.
 
 import { Actions, ctxFor, getDb, getSigninPreview, setHalalMaxPerScan, setScanEnrichDeadlineMs, type Env } from "./server";
-import { currentUser, entitledNow, freeWithAccount, handleBilling, isOwnerEmail, OWNER_ONLY_LOCK, paywallEnforced, SITE_CLOSED_MESSAGE } from "./billing";
+import { currentUser, entitledNow, freeWithAccount, handleBilling, lockAllowed, OWNER_ONLY_LOCK, paywallEnforced, SITE_CLOSED_MESSAGE } from "./billing";
 import { answerQuestion, MAX_QUESTION_CHARS } from "./assistant";
 
 const MUTATIONS = new Set([
@@ -161,10 +161,11 @@ export default {
     if (url.pathname === "/api/askMts" && request.method === "POST") {
       // Owner-only lock (Dec 21): while it is on, Ask MTS is
       // owner-only too — its live-data answers read the same scan
-      // the lock protects. The owner passes exactly as before.
+      // the lock protects. The owner and allowlisted accounts pass
+      // exactly as before.
       if (OWNER_ONLY_LOCK) {
         const askUser = await currentUser(env, request);
-        if (!isOwnerEmail(env, askUser?.email)) {
+        if (!lockAllowed(env, askUser?.email)) {
           return json({ error: SITE_CLOSED_MESSAGE }, 403);
         }
       }
@@ -194,11 +195,12 @@ export default {
     // client simply hides the preview and the form still works.
     if (url.pathname === "/api/preview" && request.method === "POST") {
       // Owner-only lock (Dec 21): the preview is dashboard data —
-      // while locked, non-owners get the empty shape (the client
-      // simply hides the preview; the sign-in form still works).
+      // while locked, non-allowed users get the empty shape (the
+      // client simply hides the preview; the sign-in form still
+      // works). The owner and allowlisted accounts get the preview.
       if (OWNER_ONLY_LOCK) {
         const previewUser = await currentUser(env, request);
-        if (!isOwnerEmail(env, previewUser?.email)) {
+        if (!lockAllowed(env, previewUser?.email)) {
           return json({ rows: [], marketOpen: false, live: false, asOf: null });
         }
       }
@@ -213,13 +215,14 @@ export default {
     if (m && request.method === "POST") {
       const name = m[1] as keyof typeof Actions;
       // Owner-only lock (Dec 21): while it is on, EVERY data action
-      // is owner-only, regardless of the paywall mode below — a
-      // signed-in non-owner (or a signed-out caller) gets the 403
-      // closed message and no data. The owner passes exactly as
-      // today. Set OWNER_ONLY_LOCK=false in billing.ts to reopen.
+      // is owner/allowlist-only, regardless of the paywall mode
+      // below — a signed-in non-allowed user (or a signed-out
+      // caller) gets the 403 closed message and no data. The owner
+      // and allowlisted accounts pass exactly as today. Set
+      // OWNER_ONLY_LOCK=false in billing.ts to reopen.
       if (OWNER_ONLY_LOCK) {
         const lockUser = await currentUser(env, request);
-        if (!isOwnerEmail(env, lockUser?.email)) {
+        if (!lockAllowed(env, lockUser?.email)) {
           return json({ error: SITE_CLOSED_MESSAGE }, 403);
         }
       }
