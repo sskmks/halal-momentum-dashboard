@@ -40,4 +40,4 @@ execSync(
   "npx esbuild client/src/social.ts --bundle --platform=node --format=esm --outfile=build-test/social.mjs --log-level=warning",
   { cwd: root, stdio: "inherit" },
 );
-execSync("node --test tests/screening.test.ts tests/indicators.test.ts tests/scan-store.test.ts tests/write-saving.test.ts tests/scan-diag.test.ts tests/scan-chunk.test.ts tests/mts-display.test.ts tests/asset-content-type.test.ts tests/billing.test.ts tests/owner-lock.test.ts tests/groups.test.ts tests/momentum.test.ts tests/assistant.test.ts tests/social.test.ts tests/preview.test.ts", { cwd: root, stdio: "inherit" });
+execSync("node --test tests/screening.test.ts tests/indicators.test.ts tests/scan-store.test.ts tests/write-saving.test.ts tests/scan-diag.test.ts tests/scan-chunk.test.ts tests/mts-display.test.ts tests/asset-content-type.test.ts tests/billing.test.ts tests/owner-lock.test.ts tests/groups.test.ts tests/momentum.test.ts tests/assistant.test.ts tests/social.test.ts tests/preview.test.ts tests/ops-stats.test.ts", { cwd: root, stdio: "inherit" });
