@@ -62,6 +62,10 @@ export interface Env {
   HALAL_MAX_PER_SCAN?: string;
   SCAN_ENRICH_DEADLINE_MS?: string;
   API_TOKEN?: string;
+  // Ops stats feed secret (index.ts GET /api/ops-stats): the MTS
+  // ops jobs send it as the X-Ops-Key header. Secret — set via the
+  // Cloudflare dashboard / wrangler secret, never in wrangler.toml.
+  OPS_STATS_KEY?: string;
   // Subscription paywall (billing.ts). All optional; paywall stays
   // off until PAYWALL_ENABLED=1 and STRIPE_SECRET_KEY is set.
   // FREE_WITH_ACCOUNT=1: sign-in required, any account entitled.

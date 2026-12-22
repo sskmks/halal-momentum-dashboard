@@ -5,6 +5,9 @@
 // from its transport (see client/src/api.ts).
 //
 //   GET  /api/health            -> { ok: true, time }
+//   GET  /api/ops-stats         -> ops jobs' user/Ask MTS numbers;
+//                                  X-Ops-Key secret header required
+//                                  (see handleOpsStats below)
 //   POST /api/getDashboard      -> dashboard snapshot (see server.ts)
 //   POST /api/liveTick          -> fresh Webull tick + dashboard
 //   POST /api/refreshScan       -> { source: "manual" | "scheduled" }
@@ -52,7 +55,7 @@ const MUTATIONS = new Set([
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, x-api-token, Authorization",
+  "Access-Control-Allow-Headers": "Content-Type, x-api-token, Authorization, X-Ops-Key",
 };
 
 function json(data: unknown, status = 200): Response {
@@ -109,6 +112,61 @@ function applyEnv(env: Env): void {
   }
 }
 
+// Constant-time string comparison (via SHA-256 digests, so the
+// loop length never depends on the secret itself).
+async function timingSafeEqual(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const va = new Uint8Array(ha);
+  const vb = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < va.length; i++) diff |= (va[i] ?? 0) ^ (vb[i] ?? 0);
+  return diff === 0;
+}
+
+// Ops stats feed (Dec 22, 2026): the MTS ops jobs (the 5-minute
+// Mission Control refresh and the 8-hour report) read the site's
+// user list + Ask MTS numbers from here over plain HTTPS instead
+// of pulling D1 through the Cloudflare connector — every connector
+// pull popped an Allow/Deny approval card at the owner. Read-only.
+// Gated SOLELY by the OPS_STATS_KEY secret, sent as the X-Ops-Key
+// header: a missing or wrong key (or the secret not being set at
+// all) is a flat 403 with no data. The route is wired BEFORE
+// billing and before every owner-lock / paywall gate in fetch()
+// because it is owner infrastructure, not a user route — the
+// owner-only lock never applies to it, and the key check is the
+// only gate. Returns exactly the three SELECTs the jobs used to
+// run against D1 directly.
+async function handleOpsStats(request: Request, env: Env): Promise<Response> {
+  const expected = env.OPS_STATS_KEY;
+  const provided = request.headers.get("X-Ops-Key");
+  if (!expected || !provided || !(await timingSafeEqual(provided, expected))) {
+    return json({ error: "forbidden" }, 403);
+  }
+  try {
+    const users = await env.DB.prepare(
+      "SELECT email, created_at FROM users ORDER BY created_at ASC",
+    ).all<{ email: string; created_at: number }>();
+    const counts = await env.DB.prepare(
+      "SELECT status, COUNT(*) AS n FROM assistant_questions GROUP BY status",
+    ).all<{ status: string; n: number }>();
+    const latest = await env.DB.prepare(
+      "SELECT question, status, created_at FROM assistant_questions ORDER BY created_at DESC LIMIT 10",
+    ).all<{ question: string; status: string; created_at: number }>();
+    return json({
+      users: users.results,
+      questionCounts: counts.results,
+      latestQuestions: latest.results,
+    });
+  } catch (e) {
+    console.error("[api] ops-stats failed", e);
+    return json({ error: e instanceof Error ? e.message : "ops stats failed" }, 500);
+  }
+}
+
 async function runAction(
   env: Env,
   name: keyof typeof Actions,
@@ -148,6 +206,11 @@ export default {
     }
     if (url.pathname === "/api/health" && request.method === "GET") {
       return json({ ok: true, time: new Date().toISOString() });
+    }
+    // Ops stats feed: BEFORE billing and every lock/paywall gate —
+    // see handleOpsStats above. Key check is the only gate.
+    if (url.pathname === "/api/ops-stats" && request.method === "GET") {
+      return handleOpsStats(request, env);
     }
     const billing = await handleBilling(request, env, url);
     if (billing) return billing;
